@@ -8,10 +8,10 @@ from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QGraphicsScene, QHBoxLayout,
+    QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter,
     QTabWidget, QVBoxLayout, QWidget,
@@ -24,6 +24,8 @@ from .export import export_game
 from .maker_assets import AssetPanel, AssetPickerDialog
 from .maker_characters import CharacterPanel
 from .maker_graph import InteractiveGraphView, StoryEdgeItem, StoryNodeItem
+from .maker_inspector import BatchScriptDialog, ItemPropertyInspector, QuickComposerBar
+from .maker_stage import LivePreviewWindow, LiveStagePreview
 from .maker_style import MAKER_STYLESHEET
 from .maker_text import TextPanel
 from .maker_theme import ThemePanel
@@ -31,6 +33,7 @@ from .maker_versions import VersionPanel
 from .player import PlayerWindow
 from .project import MUSIC_KINDS, create_project, load_project, resolve_asset_path, save_project
 from .runtime_data import compile_game
+from .script_composer import UndoHistory, apply_quick_script
 
 ITEM_TYPE_LABELS = {
     "dialogue": "对话",
@@ -42,165 +45,6 @@ ITEM_TYPE_LABELS = {
     "stop_bgm": "停止背景音乐",
     "play_sfx": "播放音效",
 }
-
-
-class LiveStagePreview(QWidget):
-    """Real-time preview of the selected node's visual state up to the active step."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.root: Path | None = None
-        self.assets: dict[str, dict] = {}
-        self.images: dict[tuple[str, str], QImage] = {}
-        self.background_id: str | None = None
-        self.sprites: dict[str, dict] = {}
-        self.speaker: str = ""
-        self.dialogue_text: str = ""
-        self.choices: list[str] = []
-        self.status_hint: str = "选择节点或演出条目即可实时预览画面"
-        self.setMinimumSize(480, 270)
-
-    def clear_cache(self):
-        self.images.clear()
-
-    def _load_image(self, asset_id: str) -> QImage:
-        if self.root is None or asset_id not in self.assets:
-            return QImage()
-        asset = self.assets[asset_id]
-        cache_key = (asset_id, asset.get("sha256", ""))
-        if cache_key not in self.images:
-            try:
-                path = resolve_asset_path(self.root, asset["path"])
-                self.images[cache_key] = QImage(str(path))
-            except (OSError, ValueError):
-                return QImage()
-        return self.images[cache_key]
-
-    def set_state(
-        self,
-        root: Path | None,
-        project: dict | None,
-        background_id: str | None,
-        sprites: dict[str, dict],
-        speaker: str = "",
-        dialogue_text: str = "",
-        status_hint: str = "",
-        choices: list[str] | None = None,
-    ):
-        self.root = root
-        self.assets = {a["id"]: a for a in project["assets"]} if project else {}
-        self.background_id = background_id
-        self.sprites = sprites
-        self.speaker = speaker
-        self.dialogue_text = dialogue_text
-        self.choices = choices or []
-        self.status_hint = status_hint
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#12151C"))
-        scale = min(self.width() / 1920, self.height() / 1080)
-        ox = (self.width() - 1920 * scale) / 2
-        oy = (self.height() - 1080 * scale) / 2
-        painter.save()
-        painter.translate(ox, oy)
-        painter.scale(scale, scale)
-        painter.fillRect(QRectF(0, 0, 1920, 1080), QColor("#1A1F2B"))
-
-        if self.background_id:
-            image = self._load_image(self.background_id)
-            if not image.isNull():
-                factor = min(1920 / image.width(), 1080 / image.height())
-                w, h = image.width() * factor, image.height() * factor
-                painter.drawImage(QRectF((1920 - w) / 2, (1080 - h) / 2, w, h), image)
-
-        defaults = {"left": (480, 1), "center": (960, 2), "right": (1440, 3)}
-        ordered = sorted(
-            self.sprites.items(),
-            key=lambda pair: (
-                (pair[1].get("placement") or {}).get("z", defaults.get(pair[0], (960, 2))[1]),
-                list(defaults).index(pair[0]) if pair[0] in defaults else 1,
-            ),
-        )
-        for slot, sprite in ordered:
-            image = self._load_image(sprite["asset_id"])
-            if image.isNull():
-                continue
-            placement = sprite.get("placement") or {}
-            factor = (864 / image.height()) * placement.get("scale_pct", 100) / 100
-            w, h = image.width() * factor, image.height() * factor
-            x = placement.get("x", defaults.get(slot, (960, 2))[0])
-            y = placement.get("y", 1040)
-            painter.drawImage(QRectF(x - w / 2, y - h, w, h), image)
-
-        if self.dialogue_text or self.speaker:
-            box = QRectF(120, 760, 1680, 260)
-            painter.setBrush(QColor(18, 24, 38, 215))
-            painter.setPen(QPen(QColor(145, 190, 235, 200), 4))
-            painter.drawRoundedRect(box, 18, 18)
-            font = painter.font()
-            font.setPixelSize(38)
-            font.setBold(True)
-            painter.setFont(font)
-            painter.setPen(QColor("#8BD3FF"))
-            if self.speaker:
-                painter.drawText(QRectF(160, 780, 1600, 56), Qt.AlignmentFlag.AlignLeft, self.speaker)
-            font.setBold(False)
-            font.setPixelSize(34)
-            painter.setFont(font)
-            painter.setPen(QColor("#F4F7FB"))
-            text_y = 845 if self.speaker else 800
-            painter.drawText(
-                QRectF(160, text_y, 1600, 160),
-                Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
-                self.dialogue_text,
-            )
-        if self.choices:
-            font = painter.font()
-            font.setPixelSize(32)
-            painter.setFont(font)
-            total_h = len(self.choices) * 92
-            start_y = max(160.0, (720.0 - total_h) / 2)
-            for idx, choice_text in enumerate(self.choices[:5]):
-                rect = QRectF(560, start_y + idx * 92, 800, 72)
-                painter.setBrush(QColor(32, 48, 74, 225))
-                painter.setPen(QPen(QColor("#67B3E8"), 3))
-                painter.drawRoundedRect(rect, 14, 14)
-                painter.setPen(QColor("#F4F7FB"))
-                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, choice_text)
-        painter.restore()
-
-        if self.status_hint:
-            hint_rect = QRectF(8, 6, self.width() - 16, 22)
-            painter.setPen(QColor("#9BB0C9"))
-            painter.drawText(hint_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.status_hint)
-
-
-class LivePreviewWindow(QWidget):
-    """Independent floating window for real-time story stage preview."""
-
-    def __init__(self, maker: "MakerWindow"):
-        super().__init__(maker, Qt.WindowType.Window)
-        self.maker = maker
-        self.setWindowTitle("实时画面预览 · GalGame Maker")
-        self.resize(860, 540)
-        self.setStyleSheet(MAKER_STYLESHEET)
-        layout = QVBoxLayout(self)
-        top = QHBoxLayout()
-        self.step_label = QLabel("未选中节点")
-        self.step_label.setProperty("sectionTitle", True)
-        top.addWidget(self.step_label, 1)
-        prev_btn = QPushButton("◀ 上一步")
-        prev_btn.clicked.connect(lambda: self.maker.step_live_preview(-1))
-        top.addWidget(prev_btn)
-        next_btn = QPushButton("下一步 ▶")
-        next_btn.clicked.connect(lambda: self.maker.step_live_preview(1))
-        top.addWidget(next_btn)
-        layout.addLayout(top)
-        self.stage = LiveStagePreview()
-        layout.addWidget(self.stage, 1)
 
 
 class ConditionDialog(QDialog):
@@ -321,6 +165,8 @@ class MakerWindow(QMainWindow):
         self.project: dict | None = None
         self.editor: ProjectEditor | None = None
         self.dirty = False
+        self.undo_history = UndoHistory()
+        self._restoring_history = False
         self.preview_window: PlayerWindow | None = None
         self.branch_cache = BranchCheckCache()
         self._branch_worker: BranchCheckWorker | None = None
@@ -330,10 +176,13 @@ class MakerWindow(QMainWindow):
         self.branch_check_timer.setInterval(300)
         self.branch_check_timer.timeout.connect(self._start_background_branch_check)
         self.setWindowTitle("GalGame Maker")
-        self.resize(1360, 860)
+        self.resize(1420, 900)
         self.setStyleSheet(MAKER_STYLESHEET)
         self.live_preview_window = LivePreviewWindow(self)
         self.live_preview = self.live_preview_window.stage
+        self.live_preview.sprite_selected.connect(self._on_stage_sprite_selected)
+        self.live_preview.sprite_placement_changed.connect(self._on_stage_sprite_moved)
+        self.live_preview.dialogue_activated.connect(self._on_stage_dialogue_activated)
         self._make_menu()
         tabs = QTabWidget()
         self.setCentralWidget(tabs)
@@ -355,20 +204,46 @@ class MakerWindow(QMainWindow):
 
     def _make_menu(self):
         file_menu = self.menuBar().addMenu("项目")
-        for label, handler in (
-            ("新建", self.new_project),
-            ("打开", self.open_project),
-            ("保存", self.save),
-            ("创建版本快照", lambda: self.version_panel.create_snapshot()),
-            ("实时画面预览窗口", self.open_live_preview),
-            ("运行预览", self.preview),
-            ("调试预览", self.preview_debug),
-            ("生成片尾报幕", self.generate_credits),
-            ("导出游戏", self.export),
+        for label, handler, shortcut in (
+            ("新建", self.new_project, None),
+            ("打开", self.open_project, None),
+            ("保存", self.save, QKeySequence.StandardKey.Save),
+            ("创建版本快照", lambda: self.version_panel.create_snapshot(), None),
+            ("实时画面预览窗口", self.open_live_preview, None),
+            ("运行预览", self.preview, "F5"),
+            ("从当前节点运行预览", self.preview_from_current_node, "Shift+F5"),
+            ("调试预览", self.preview_debug, None),
+            ("生成片尾报幕", self.generate_credits, None),
+            ("导出游戏", self.export, None),
         ):
             action = QAction(label, self)
+            if shortcut is not None:
+                action.setShortcut(shortcut)
             action.triggered.connect(handler)
             file_menu.addAction(action)
+
+        edit_menu = self.menuBar().addMenu("编辑")
+        self.undo_action = QAction("撤销", self)
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.undo_action.triggered.connect(self.undo)
+        self.undo_action.setEnabled(False)
+        edit_menu.addAction(self.undo_action)
+
+        self.redo_action = QAction("重做", self)
+        self.redo_action.setShortcuts([QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Y")])
+        self.redo_action.triggered.connect(self.redo)
+        self.redo_action.setEnabled(False)
+        edit_menu.addAction(self.redo_action)
+
+        edit_menu.addSeparator()
+        batch_action = QAction("批量剧本写作（写作即创作）", self)
+        batch_action.triggered.connect(self.open_batch_script_dialog)
+        edit_menu.addAction(batch_action)
+
+        search_action = QAction("快速检索项目内容", self)
+        search_action.setShortcut(QKeySequence.StandardKey.Find)
+        search_action.triggered.connect(self.focus_quick_search)
+        edit_menu.addAction(search_action)
 
     def _make_story_tab(self):
         container = QWidget()
@@ -376,27 +251,70 @@ class MakerWindow(QMainWindow):
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        toolbar.setSpacing(5)
+
+        def _add_sep():
+            sep = QFrame()
+            sep.setProperty("toolbarSep", True)
+            sep.setFixedHeight(22)
+            toolbar.addWidget(sep)
+
+        self.undo_btn = QPushButton("撤销")
+        self.undo_btn.setToolTip("撤销上一步编辑 (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo)
+        toolbar.addWidget(self.undo_btn)
+
+        self.redo_btn = QPushButton("重做")
+        self.redo_btn.setToolTip("重做编辑 (Ctrl+Y)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self.redo)
+        toolbar.addWidget(self.redo_btn)
+        _add_sep()
+
         for label, handler in (
             ("新建节点", self.add_node),
             ("改名", self.rename_node),
             ("复制", self.copy_node),
             ("删除", self.delete_node),
             ("连接节点", self.connect_nodes),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(handler)
+            toolbar.addWidget(button)
+        _add_sep()
+
+        for label, handler in (
             ("设为开场", self.set_start),
             ("设为/取消结局", self.set_ending),
             ("片尾视频", self.set_credits_video),
             ("全局变量", self.manage_variables),
             ("检查分支", self.retry_branch_check),
-            ("实时预览窗口", self.open_live_preview),
-            ("运行预览", self.preview),
-            ("调试预览", self.preview_debug),
         ):
             button = QPushButton(label)
             if label == "设为/取消结局":
                 button.setToolTip("没有后继连接的终点（叶节点）可设为结局；播完演出后自动结束故事")
-            if label in {"实时预览窗口", "运行预览"}:
-                button.setProperty("accent", True)
+            button.clicked.connect(handler)
+            toolbar.addWidget(button)
+        _add_sep()
+
+        self.toggle_embedded_btn = QPushButton("内嵌预览")
+        self.toggle_embedded_btn.setCheckable(True)
+        self.toggle_embedded_btn.setChecked(True)
+        self.toggle_embedded_btn.setToolTip("展开/折叠剧情页内嵌的所见即所得舞台预览")
+        self.toggle_embedded_btn.toggled.connect(self._toggle_embedded_preview)
+        toolbar.addWidget(self.toggle_embedded_btn)
+
+        for label, handler, prop, tip in (
+            ("独立预览窗", self.open_live_preview, "accent", "在独立浮动窗口打开实时画面预览"),
+            ("运行预览 F5", self.preview, "primaryRun", "从开场节点运行完整预览 (F5)"),
+            ("从当前节点试玩", self.preview_from_current_node, "accent", "从当前选中节点立即试玩 (Shift+F5)"),
+            ("调试预览", self.preview_debug, None, "自定义起始节点与初始变量运行调试"),
+        ):
+            button = QPushButton(label)
+            if prop:
+                button.setProperty(prop, True)
+            button.setToolTip(tip)
             button.clicked.connect(handler)
             toolbar.addWidget(button)
         toolbar.addStretch()
@@ -404,6 +322,34 @@ class MakerWindow(QMainWindow):
 
         split = QSplitter()
         outer.addWidget(split, 1)
+
+        # Left column: LetsGal-style collapsible WYSIWYG embedded stage + Node Graph
+        left_split = QSplitter(Qt.Orientation.Vertical)
+
+        self.embedded_stage_box = QFrame()
+        self.embedded_stage_box.setProperty("studioCard", True)
+        stage_layout = QVBoxLayout(self.embedded_stage_box)
+        stage_layout.setContentsMargins(8, 6, 8, 6)
+        stage_layout.setSpacing(4)
+        stage_header = QHBoxLayout()
+        self.embedded_step_label = QLabel("所见即所得舞台预览 · 拖拽立绘调位 · 滚轮缩放 · 双击对话框编辑")
+        self.embedded_step_label.setProperty("sectionTitle", True)
+        stage_header.addWidget(self.embedded_step_label, 1)
+        prev_step_btn = QPushButton("◀ 上一步")
+        prev_step_btn.setProperty("pill", True)
+        prev_step_btn.clicked.connect(lambda: self.step_live_preview(-1))
+        stage_header.addWidget(prev_step_btn)
+        next_step_btn = QPushButton("下一步 ▶")
+        next_step_btn.setProperty("pill", True)
+        next_step_btn.clicked.connect(lambda: self.step_live_preview(1))
+        stage_header.addWidget(next_step_btn)
+        stage_layout.addLayout(stage_header)
+        self.embedded_preview = LiveStagePreview(interactive=True)
+        self.embedded_preview.sprite_selected.connect(self._on_stage_sprite_selected)
+        self.embedded_preview.sprite_placement_changed.connect(self._on_stage_sprite_moved)
+        self.embedded_preview.dialogue_activated.connect(self._on_stage_dialogue_activated)
+        stage_layout.addWidget(self.embedded_preview, 1)
+        left_split.addWidget(self.embedded_stage_box)
 
         graph_box = QWidget()
         graph_layout = QVBoxLayout(graph_box)
@@ -414,29 +360,31 @@ class MakerWindow(QMainWindow):
         self.scene = QGraphicsScene()
         self.graph = InteractiveGraphView(self.scene, dark=True)
         graph_layout.addWidget(self.graph, 1)
-        split.addWidget(graph_box)
+        left_split.addWidget(graph_box)
+        left_split.setSizes([340, 440])
+        split.addWidget(left_split)
 
         side = QWidget()
-        side.setMinimumWidth(360)
+        side.setMinimumWidth(420)
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(6, 0, 0, 0)
         nodes_title = QLabel("剧情节点")
         nodes_title.setProperty("sectionTitle", True)
         side_layout.addWidget(nodes_title)
         self.nodes_list = QListWidget()
-        self.nodes_list.setMaximumHeight(165)
+        self.nodes_list.setMaximumHeight(135)
         self.nodes_list.currentItemChanged.connect(self.on_node_selected)
         side_layout.addWidget(self.nodes_list)
 
         self.inspector_tabs = QTabWidget()
         side_layout.addWidget(self.inspector_tabs, 1)
 
-        # Tab 1: Playback items only (no choices mixed in)
+        # Tab 1: Playback items + LetsGal Quick Composer + Live Item Property Inspector
         items_tab = QWidget()
         items_layout = QVBoxLayout(items_tab)
-        items_layout.addWidget(QLabel("点击演出条目可在「实时预览窗口」中查看该步画面"))
+        items_layout.setSpacing(6)
         self.items_list = QListWidget()
-        self.items_list.currentRowChanged.connect(self.update_live_preview)
+        self.items_list.currentRowChanged.connect(self._on_item_row_changed)
         items_layout.addWidget(self.items_list, 1)
         item_actions = QHBoxLayout()
         for label, handler in (
@@ -454,15 +402,18 @@ class MakerWindow(QMainWindow):
         insert_button.setMenu(insert_menu)
         item_actions.insertWidget(1, insert_button)
         items_layout.addLayout(item_actions)
-        media_actions = QHBoxLayout()
-        for label, handler in (
-            ("关联对白语音", self.set_dialogue_voice),
-            ("切换立绘", self.switch_sprite),
-        ):
-            button = QPushButton(label)
-            button.clicked.connect(handler)
-            media_actions.addWidget(button)
-        items_layout.addLayout(media_actions)
+
+        self.quick_composer = QuickComposerBar(self)
+        self.quick_composer.quick_line_submitted.connect(self._on_quick_line_submitted)
+        self.quick_composer.quick_action_requested.connect(self._on_quick_action)
+        items_layout.addWidget(self.quick_composer)
+
+        self.item_inspector = ItemPropertyInspector(self)
+        self.item_inspector.item_modified.connect(self._on_inspector_item_modified)
+        self.item_inspector.voice_action_requested.connect(self.set_dialogue_voice)
+        self.item_inspector.sprite_switch_requested.connect(self.switch_sprite)
+        self.item_inspector.edit_dialog_requested.connect(self.edit_item)
+        items_layout.addWidget(self.item_inspector)
         self.inspector_tabs.addTab(items_tab, "播放顺序")
 
         # Tab 2: Node properties — choices (local choice variable) + node-local variables + globals
@@ -538,6 +489,68 @@ class MakerWindow(QMainWindow):
         split.setSizes([900, 420])
         return container
 
+    def _toggle_embedded_preview(self, checked: bool):
+        self.embedded_stage_box.setVisible(checked)
+
+    def _sync_history_controls(self):
+        can_undo = self.undo_history.can_undo
+        can_redo = self.undo_history.can_redo
+        if hasattr(self, "undo_action"):
+            self.undo_action.setEnabled(can_undo)
+        if hasattr(self, "redo_action"):
+            self.redo_action.setEnabled(can_redo)
+        if hasattr(self, "undo_btn"):
+            self.undo_btn.setEnabled(can_undo)
+        if hasattr(self, "redo_btn"):
+            self.redo_btn.setEnabled(can_redo)
+
+    def _apply_history_snapshot(self, snapshot: dict):
+        if self.project is None or self.editor is None:
+            return
+        selected_node = self.current_node()
+        selected_node_id = selected_node["id"] if selected_node else None
+        selected_row = self.items_list.currentRow()
+        self._restoring_history = True
+        try:
+            self.project.clear()
+            self.project.update(snapshot)
+            self.editor.bump_version()
+            self.dirty = True
+            self.update_title()
+            self.refresh_story(selected_node_id)
+            if selected_row >= 0 and selected_row < self.items_list.count():
+                self.items_list.setCurrentRow(selected_row)
+            self.asset_panel.refresh()
+            self.character_panel.refresh()
+            self.text_panel.refresh()
+            self.theme_panel.load_part()
+            self.quick_composer.refresh_characters(self.project.get("characters", []))
+            self.schedule_branch_check()
+        finally:
+            self._restoring_history = False
+        self._sync_history_controls()
+
+    def undo(self):
+        if self.project is None:
+            return
+        snapshot = self.undo_history.undo()
+        if snapshot is not None:
+            self._apply_history_snapshot(snapshot)
+
+    def redo(self):
+        if self.project is None:
+            return
+        snapshot = self.undo_history.redo()
+        if snapshot is not None:
+            self._apply_history_snapshot(snapshot)
+
+    def focus_quick_search(self):
+        if not self.require_project():
+            return
+        self.tabs.setCurrentWidget(self.text_panel)
+        self.text_panel.query.setFocus()
+        self.text_panel.query.selectAll()
+
     def open_live_preview(self):
         self.update_live_preview()
         self.live_preview_window.show()
@@ -563,6 +576,10 @@ class MakerWindow(QMainWindow):
         self.dirty = True
         if self.editor is not None:
             self.editor.bump_version()
+        if self.project is not None and not self._restoring_history:
+            self.undo_history.record(self.project)
+            self._sync_history_controls()
+            self.quick_composer.refresh_characters(self.project.get("characters", []))
         self.update_title()
         if self.project is not None:
             self.schedule_branch_check()
@@ -626,6 +643,7 @@ class MakerWindow(QMainWindow):
             self.editor.close()
         self.branch_cache.clear()
         self.live_preview.clear_cache()
+        self.embedded_preview.clear_cache()
         self.root = root
         self.project = project
         self.editor = ProjectEditor(
@@ -633,8 +651,11 @@ class MakerWindow(QMainWindow):
             index_path=root / ".cache" / "search_index.sqlite",
         )
         self.editor.sync_search_index(force_version=True)
+        self.undo_history.reset(project)
+        self._sync_history_controls()
         self.dirty = False
         self.update_title()
+        self.quick_composer.refresh_characters(project.get("characters", []))
         self.refresh_story()
         self.asset_panel.refresh()
         self.character_panel.refresh()
@@ -878,8 +899,11 @@ class MakerWindow(QMainWindow):
             self.global_vars_list.clear()
             self.edges_list.clear()
             self.leaf_hint.clear()
+            self.item_inspector.load_item(None, [], [])
             self.live_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
+            self.embedded_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
             self.live_preview_window.step_label.setText("未选中节点")
+            self.embedded_step_label.setText("所见即所得舞台预览 · 未选中节点")
             return
         for item in node["items"]:
             row = QListWidgetItem(self._format_item_label(item))
@@ -889,7 +913,7 @@ class MakerWindow(QMainWindow):
         if self.items_list.count():
             self.items_list.setCurrentRow(self.items_list.count() - 1 if item_row is None else item_row)
         else:
-            self.update_live_preview()
+            self._on_item_row_changed(-1)
         self.refresh_node_variables(node)
         self.refresh_edges(node)
 
@@ -924,11 +948,143 @@ class MakerWindow(QMainWindow):
                 row.setData(Qt.ItemDataRole.UserRole, var["id"])
                 self.global_vars_list.addItem(row)
 
+    def _on_item_row_changed(self, row: int = -1):
+        node = self.current_node()
+        if node is not None and self.project is not None and 0 <= row < len(node["items"]):
+            self.item_inspector.load_item(
+                node["items"][row],
+                self.project.get("characters", []),
+                self.project.get("assets", []),
+            )
+        else:
+            self.item_inspector.load_item(
+                None,
+                self.project.get("characters", []) if self.project else [],
+                self.project.get("assets", []) if self.project else [],
+            )
+        self.update_live_preview()
+
+    def _on_inspector_item_modified(self, item_id: str):
+        node = self.current_node()
+        if node is None:
+            return
+        for idx, entry in enumerate(node["items"]):
+            if entry["id"] == item_id:
+                row_item = self.items_list.item(idx)
+                if row_item is not None:
+                    row_item.setText(self._format_item_label(entry))
+                break
+        self.mark_dirty()
+        self.update_live_preview()
+
+    def _on_stage_sprite_selected(self, slot: str, item_id: str):
+        node = self.current_node()
+        if node is None or not item_id:
+            return
+        for idx, entry in enumerate(node["items"]):
+            if entry["id"] == item_id:
+                if self.items_list.currentRow() != idx:
+                    self.items_list.setCurrentRow(idx)
+                break
+
+    def _on_stage_sprite_moved(self, slot: str, item_id: str, placement: dict):
+        node = self.current_node()
+        if node is None or self.project is None:
+            return
+        target = None
+        if item_id:
+            target = next((it for it in node["items"] if it["id"] == item_id), None)
+        if target is None:
+            # Fallback to the latest show_sprite in this slot up to current step.
+            row_idx = self.items_list.currentRow()
+            limit = len(node["items"]) if row_idx < 0 else row_idx + 1
+            for it in reversed(node["items"][:limit]):
+                if it["type"] == "show_sprite" and it.get("slot") == slot:
+                    target = it
+                    break
+        if target is None:
+            return
+        target["placement"] = dict(placement)
+        self.mark_dirty()
+        # Keep inspector spinboxes synced if this sprite item is currently selected.
+        row = self.items_list.currentRow()
+        if 0 <= row < len(node["items"]) and node["items"][row]["id"] == target["id"]:
+            self.item_inspector.load_item(
+                target, self.project.get("characters", []), self.project.get("assets", [])
+            )
+        self.update_live_preview()
+
+    def _on_stage_dialogue_activated(self):
+        self.inspector_tabs.setCurrentIndex(0)
+        self.item_inspector.focus_text_editor()
+
+    def _on_quick_line_submitted(self, character_id: str | None, text: str):
+        if not self.require_project():
+            return
+        node = self.current_node()
+        if node is None:
+            node = self.editor.add_node("开场")
+            self.refresh_story(node["id"])
+        if character_id:
+            self.editor.add_item(node["id"], "dialogue", character_id=character_id, text=text)
+        else:
+            self.editor.add_item(node["id"], "narration", text=text)
+        self.mark_dirty()
+        new_row = len(node["items"]) - 1
+        self.on_node_selected(None, None, item_row=new_row)
+        self.draw_graph()
+
+    def _on_quick_action(self, action_id: str):
+        if not self.require_project():
+            return
+        if action_id == "batch_script":
+            self.open_batch_script_dialog()
+            return
+        if self.current_node() is None:
+            node = self.editor.add_node("开场")
+            self.refresh_story(node["id"])
+        self.add_item(preset_kind=action_id)
+
+    def open_batch_script_dialog(self):
+        if not self.require_project():
+            return
+        node = self.current_node()
+        if node is None:
+            node = self.editor.add_node("开场")
+            self.refresh_story(node["id"])
+        dialog = BatchScriptDialog(self.project.get("characters", []), parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        lines = dialog.parsed_lines()
+        if not lines:
+            return
+        insert_at = None
+        if dialog.insert_after_check.isChecked() and self.items_list.currentRow() >= 0:
+            insert_at = self.items_list.currentRow() + 1
+        created_items, created_chars = apply_quick_script(
+            self.editor,
+            node["id"],
+            lines,
+            create_missing_characters=dialog.auto_create_check.isChecked(),
+            insert_at=insert_at,
+        )
+        if not created_items:
+            return
+        self.mark_dirty()
+        if created_chars:
+            self.character_panel.refresh()
+        self.quick_composer.refresh_characters(self.project.get("characters", []))
+        target_row = (insert_at + len(created_items) - 1) if insert_at is not None else (len(node["items"]) - 1)
+        self.on_node_selected(None, None, item_row=target_row)
+        self.draw_graph()
+
     def update_live_preview(self, *_):
         node = self.current_node()
         if node is None or self.project is None:
             self.live_preview.set_state(self.root, self.project, None, {})
+            self.embedded_preview.set_state(self.root, self.project, None, {})
             self.live_preview_window.step_label.setText("未选中节点")
+            self.embedded_step_label.setText("所见即所得舞台预览 · 未选中节点")
             return
         items = node["items"]
         row_idx = self.items_list.currentRow()
@@ -947,8 +1103,9 @@ class MakerWindow(QMainWindow):
                 bg_id = item.get("asset_id")
             elif kind == "show_sprite":
                 sprites[item["slot"]] = {
+                    "item_id": item["id"],
                     "asset_id": item["asset_id"],
-                    "placement": item.get("placement"),
+                    "placement": deepcopy(item.get("placement")),
                 }
             elif kind == "hide_sprite":
                 sprites.pop(item["slot"], None)
@@ -963,8 +1120,13 @@ class MakerWindow(QMainWindow):
         if not items:
             hint = f"节点「{node['name']}」（暂无演出条目）"
         self.live_preview_window.step_label.setText(hint)
+        self.embedded_step_label.setText(f"舞台预览 · {hint}")
         self.live_preview.set_state(
             self.root, self.project, bg_id, sprites,
+            speaker=speaker, dialogue_text=text, status_hint=hint, choices=show_choices,
+        )
+        self.embedded_preview.set_state(
+            self.root, self.project, bg_id, deepcopy(sprites),
             speaker=speaker, dialogue_text=text, status_hint=hint, choices=show_choices,
         )
 
@@ -1648,7 +1810,7 @@ class MakerWindow(QMainWindow):
             return
         self.add_item(index=row + offset)
 
-    def add_item(self, *, index: int | None = None):
+    def add_item(self, *, index: int | None = None, preset_kind: str | None = None):
         node = self.current_node()
         if node is None:
             return
@@ -1656,13 +1818,16 @@ class MakerWindow(QMainWindow):
             "dialogue", "narration", "set_background", "show_sprite",
             "hide_sprite", "play_bgm", "stop_bgm", "play_sfx",
         ]
-        kind_labels = [f"{ITEM_TYPE_LABELS[k]} ({k})" for k in kinds]
-        selected_label, accepted = QInputDialog.getItem(
-            self, "添加演出", "类型", kind_labels, editable=False,
-        )
-        if not accepted:
-            return
-        kind = kinds[kind_labels.index(selected_label)]
+        if preset_kind in kinds:
+            kind = preset_kind
+        else:
+            kind_labels = [f"{ITEM_TYPE_LABELS[k]} ({k})" for k in kinds]
+            selected_label, accepted = QInputDialog.getItem(
+                self, "添加演出", "类型", kind_labels, editable=False,
+            )
+            if not accepted:
+                return
+            kind = kinds[kind_labels.index(selected_label)]
         fields = {}
         if kind in {"dialogue", "narration"}:
             text, accepted = QInputDialog.getMultiLineText(self, "文本", "正文")
@@ -1865,6 +2030,28 @@ class MakerWindow(QMainWindow):
             QMessageBox.warning(self, "无法预览", str(error))
             return
         self.preview_window = PlayerWindow(game, self.root, autosave=False)
+        self.preview_window.show()
+
+    def preview_from_current_node(self):
+        """LetsGal-style Shift+F5 instant playtest starting from the selected node."""
+        if not self.require_project():
+            return
+        node = self.current_node()
+        if node is None:
+            QMessageBox.information(self, "试玩预览", "请先选择一个剧情节点")
+            return
+        try:
+            game = compile_game(self.project, self.root, branch_cache=self.branch_cache)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "无法预览", str(error))
+            return
+        self.preview_window = PlayerWindow(
+            game,
+            self.root,
+            start_node_id=node["id"],
+            auto_start=True,
+            autosave=False,
+        )
         self.preview_window.show()
 
     def preview_debug(self):

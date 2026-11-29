@@ -92,6 +92,40 @@ QPushButton[accent="true"] {
 QPushButton[accent="true"]:hover {
     background-color: #2E7EB0;
 }
+QPushButton[primaryRun="true"] {
+    background-color: #1F7A5C;
+    border-color: #34D399;
+    color: #FFFFFF;
+    font-weight: bold;
+}
+QPushButton[primaryRun="true"]:hover {
+    background-color: #269470;
+}
+QPushButton[pill="true"] {
+    background-color: #1E2533;
+    color: #B8D4EE;
+    border: 1px solid #324059;
+    border-radius: 12px;
+    padding: 3px 10px;
+    min-height: 18px;
+    font-size: 12px;
+}
+QPushButton[pill="true"]:hover {
+    background-color: #2A3850;
+    border-color: #4EA8DE;
+    color: #FFFFFF;
+}
+
+QFrame[studioCard="true"] {
+    background-color: #171B24;
+    border: 1px solid #2A3244;
+    border-radius: 8px;
+}
+QFrame[toolbarSep="true"] {
+    background-color: #2D3546;
+    max-width: 1px;
+    margin: 3px 4px;
+}
 
 QLineEdit, QTextEdit, QSpinBox, QComboBox {
     background-color: #12151C;
