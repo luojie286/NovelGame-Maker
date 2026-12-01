@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QGraphicsScene, QHBoxLayout,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter,
-    QTabWidget, QVBoxLayout, QWidget,
+    QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .branch_check import BranchCheckCache, NodeCheckState, referenced_variable_ids
@@ -24,13 +27,33 @@ from .export import export_game
 from .maker_assets import AssetPanel, AssetPickerDialog
 from .maker_characters import CharacterPanel
 from .maker_graph import InteractiveGraphView, StoryEdgeItem, StoryNodeItem
-from .maker_style import MAKER_STYLESHEET
+from .maker_inspector import BatchScriptDialog, ItemPropertyInspector, QuickComposerBar
+from .maker_stage import LivePreviewWindow, LiveStagePreview
+from .maker_style import MAKER_STYLESHEET, get_studio_stylesheet, repolish
 from .maker_text import TextPanel
 from .maker_theme import ThemePanel
 from .maker_versions import VersionPanel
+from .maker_welcome import WelcomeHubWidget
 from .player import PlayerWindow
-from .project import MUSIC_KINDS, create_project, load_project, resolve_asset_path, save_project
+from .project import (
+    CANVAS_PRESETS,
+    HEX_COLOR_PATTERN,
+    MUSIC_KINDS,
+    create_project,
+    load_project,
+    normalized_project_settings,
+    resolve_asset_path,
+    save_project,
+)
 from .runtime_data import compile_game
+from .script_composer import UndoHistory, apply_quick_script
+from .studio_config import (
+    example_story_path,
+    is_bundled_example_path,
+    load_studio_config,
+    record_recent_project,
+    save_studio_config,
+)
 
 ITEM_TYPE_LABELS = {
     "dialogue": "对话",
@@ -42,165 +65,6 @@ ITEM_TYPE_LABELS = {
     "stop_bgm": "停止背景音乐",
     "play_sfx": "播放音效",
 }
-
-
-class LiveStagePreview(QWidget):
-    """Real-time preview of the selected node's visual state up to the active step."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.root: Path | None = None
-        self.assets: dict[str, dict] = {}
-        self.images: dict[tuple[str, str], QImage] = {}
-        self.background_id: str | None = None
-        self.sprites: dict[str, dict] = {}
-        self.speaker: str = ""
-        self.dialogue_text: str = ""
-        self.choices: list[str] = []
-        self.status_hint: str = "选择节点或演出条目即可实时预览画面"
-        self.setMinimumSize(480, 270)
-
-    def clear_cache(self):
-        self.images.clear()
-
-    def _load_image(self, asset_id: str) -> QImage:
-        if self.root is None or asset_id not in self.assets:
-            return QImage()
-        asset = self.assets[asset_id]
-        cache_key = (asset_id, asset.get("sha256", ""))
-        if cache_key not in self.images:
-            try:
-                path = resolve_asset_path(self.root, asset["path"])
-                self.images[cache_key] = QImage(str(path))
-            except (OSError, ValueError):
-                return QImage()
-        return self.images[cache_key]
-
-    def set_state(
-        self,
-        root: Path | None,
-        project: dict | None,
-        background_id: str | None,
-        sprites: dict[str, dict],
-        speaker: str = "",
-        dialogue_text: str = "",
-        status_hint: str = "",
-        choices: list[str] | None = None,
-    ):
-        self.root = root
-        self.assets = {a["id"]: a for a in project["assets"]} if project else {}
-        self.background_id = background_id
-        self.sprites = sprites
-        self.speaker = speaker
-        self.dialogue_text = dialogue_text
-        self.choices = choices or []
-        self.status_hint = status_hint
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#12151C"))
-        scale = min(self.width() / 1920, self.height() / 1080)
-        ox = (self.width() - 1920 * scale) / 2
-        oy = (self.height() - 1080 * scale) / 2
-        painter.save()
-        painter.translate(ox, oy)
-        painter.scale(scale, scale)
-        painter.fillRect(QRectF(0, 0, 1920, 1080), QColor("#1A1F2B"))
-
-        if self.background_id:
-            image = self._load_image(self.background_id)
-            if not image.isNull():
-                factor = min(1920 / image.width(), 1080 / image.height())
-                w, h = image.width() * factor, image.height() * factor
-                painter.drawImage(QRectF((1920 - w) / 2, (1080 - h) / 2, w, h), image)
-
-        defaults = {"left": (480, 1), "center": (960, 2), "right": (1440, 3)}
-        ordered = sorted(
-            self.sprites.items(),
-            key=lambda pair: (
-                (pair[1].get("placement") or {}).get("z", defaults.get(pair[0], (960, 2))[1]),
-                list(defaults).index(pair[0]) if pair[0] in defaults else 1,
-            ),
-        )
-        for slot, sprite in ordered:
-            image = self._load_image(sprite["asset_id"])
-            if image.isNull():
-                continue
-            placement = sprite.get("placement") or {}
-            factor = (864 / image.height()) * placement.get("scale_pct", 100) / 100
-            w, h = image.width() * factor, image.height() * factor
-            x = placement.get("x", defaults.get(slot, (960, 2))[0])
-            y = placement.get("y", 1040)
-            painter.drawImage(QRectF(x - w / 2, y - h, w, h), image)
-
-        if self.dialogue_text or self.speaker:
-            box = QRectF(120, 760, 1680, 260)
-            painter.setBrush(QColor(18, 24, 38, 215))
-            painter.setPen(QPen(QColor(145, 190, 235, 200), 4))
-            painter.drawRoundedRect(box, 18, 18)
-            font = painter.font()
-            font.setPixelSize(38)
-            font.setBold(True)
-            painter.setFont(font)
-            painter.setPen(QColor("#8BD3FF"))
-            if self.speaker:
-                painter.drawText(QRectF(160, 780, 1600, 56), Qt.AlignmentFlag.AlignLeft, self.speaker)
-            font.setBold(False)
-            font.setPixelSize(34)
-            painter.setFont(font)
-            painter.setPen(QColor("#F4F7FB"))
-            text_y = 845 if self.speaker else 800
-            painter.drawText(
-                QRectF(160, text_y, 1600, 160),
-                Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
-                self.dialogue_text,
-            )
-        if self.choices:
-            font = painter.font()
-            font.setPixelSize(32)
-            painter.setFont(font)
-            total_h = len(self.choices) * 92
-            start_y = max(160.0, (720.0 - total_h) / 2)
-            for idx, choice_text in enumerate(self.choices[:5]):
-                rect = QRectF(560, start_y + idx * 92, 800, 72)
-                painter.setBrush(QColor(32, 48, 74, 225))
-                painter.setPen(QPen(QColor("#67B3E8"), 3))
-                painter.drawRoundedRect(rect, 14, 14)
-                painter.setPen(QColor("#F4F7FB"))
-                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, choice_text)
-        painter.restore()
-
-        if self.status_hint:
-            hint_rect = QRectF(8, 6, self.width() - 16, 22)
-            painter.setPen(QColor("#9BB0C9"))
-            painter.drawText(hint_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.status_hint)
-
-
-class LivePreviewWindow(QWidget):
-    """Independent floating window for real-time story stage preview."""
-
-    def __init__(self, maker: "MakerWindow"):
-        super().__init__(maker, Qt.WindowType.Window)
-        self.maker = maker
-        self.setWindowTitle("实时画面预览 · GalGame Maker")
-        self.resize(860, 540)
-        self.setStyleSheet(MAKER_STYLESHEET)
-        layout = QVBoxLayout(self)
-        top = QHBoxLayout()
-        self.step_label = QLabel("未选中节点")
-        self.step_label.setProperty("sectionTitle", True)
-        top.addWidget(self.step_label, 1)
-        prev_btn = QPushButton("◀ 上一步")
-        prev_btn.clicked.connect(lambda: self.maker.step_live_preview(-1))
-        top.addWidget(prev_btn)
-        next_btn = QPushButton("下一步 ▶")
-        next_btn.clicked.connect(lambda: self.maker.step_live_preview(1))
-        top.addWidget(next_btn)
-        layout.addLayout(top)
-        self.stage = LiveStagePreview()
-        layout.addWidget(self.stage, 1)
 
 
 class ConditionDialog(QDialog):
@@ -314,13 +178,150 @@ class BranchCheckWorker(QThread):
         self.batch_finished.emit(states, worker_cache.snapshot_pairs())
 
 
+class ProjectSettingsDialog(QDialog):
+    """Modal editor for project canvas resolution, metadata, and autosave settings."""
+
+    def __init__(self, project: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("项目设置")
+        self.resize(520, 440)
+        settings = normalized_project_settings(project)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.title_input = QLineEdit(project.get("title", ""))
+        form.addRow("作品标题 *", self.title_input)
+
+        self.resolution_combo = QComboBox()
+        current_dim = (int(settings["canvas_width"]), int(settings["canvas_height"]))
+        matched = False
+        for _, width, height, label in CANVAS_PRESETS:
+            self.resolution_combo.addItem(label, (width, height))
+            if (width, height) == current_dim:
+                self.resolution_combo.setCurrentIndex(self.resolution_combo.count() - 1)
+                matched = True
+        if not matched:
+            self.resolution_combo.insertItem(
+                0, f"{current_dim[0]} × {current_dim[1]} (自定义)", current_dim
+            )
+            self.resolution_combo.setCurrentIndex(0)
+        form.addRow("画布分辨率", self.resolution_combo)
+
+        self.author_input = QLineEdit(settings["author"])
+        self.author_input.setPlaceholderText("(可选)")
+        form.addRow("作者", self.author_input)
+
+        self.description_input = QTextEdit(settings["description"])
+        self.description_input.setMaximumHeight(82)
+        self.description_input.setPlaceholderText("(可选)")
+        form.addRow("描述", self.description_input)
+
+        self.window_title_input = QLineEdit(settings["window_title"])
+        self.window_title_input.setPlaceholderText("留空则使用作品标题")
+        form.addRow("窗口标题", self.window_title_input)
+
+        bg_row = QHBoxLayout()
+        self.bg_color_swatch = QPushButton()
+        self.bg_color_swatch.setFixedSize(26, 26)
+        self.bg_color_swatch.clicked.connect(self._pick_color)
+        bg_row.addWidget(self.bg_color_swatch)
+        self.bg_color_input = QLineEdit(settings["background_color"])
+        self.bg_color_input.setMaximumWidth(120)
+        self.bg_color_input.textChanged.connect(self._sync_swatch)
+        bg_row.addWidget(self.bg_color_input)
+        pick_btn = QPushButton("选择颜色")
+        pick_btn.clicked.connect(self._pick_color)
+        bg_row.addWidget(pick_btn)
+        bg_row.addStretch()
+        form.addRow("背景色", bg_row)
+        self._sync_swatch(settings["background_color"])
+
+        self.autosave_check = QCheckBox("启用定时自动保存")
+        self.autosave_check.setChecked(bool(settings["autosave_enabled"]))
+        form.addRow("自动保存", self.autosave_check)
+
+        self.autosave_interval_spin = QSpinBox()
+        self.autosave_interval_spin.setRange(10, 3600)
+        self.autosave_interval_spin.setSuffix(" 秒")
+        self.autosave_interval_spin.setValue(int(settings["autosave_interval_sec"]))
+        form.addRow("自动保存间隔", self.autosave_interval_spin)
+
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _sync_swatch(self, text: str) -> None:
+        cleaned = text.strip()
+        if HEX_COLOR_PATTERN.fullmatch(cleaned):
+            self.bg_color_swatch.setStyleSheet(
+                f"background-color: {cleaned.upper()}; border: 1px solid #98A2B3; border-radius: 5px;"
+            )
+
+    def _pick_color(self) -> None:
+        raw = self.bg_color_input.text().strip()
+        initial = QColor(raw) if QColor.isValidColorName(raw) else QColor("#000000")
+        chosen = QColorDialog.getColor(initial, self, "选择画布背景色")
+        if chosen.isValid():
+            self.bg_color_input.setText(chosen.name().upper())
+
+    def _on_accept(self) -> None:
+        if not self.title_input.text().strip():
+            QMessageBox.warning(self, "项目设置", "作品标题不能为空")
+            return
+        bg = self.bg_color_input.text().strip()
+        if not HEX_COLOR_PATTERN.fullmatch(bg):
+            QMessageBox.warning(self, "项目设置", "请输入 #RGB 或 #RRGGBB 格式的背景色")
+            return
+        self.accept()
+
+    def result_title_and_settings(self) -> tuple[str, dict]:
+        width, height = self.resolution_combo.currentData() or (1920, 1080)
+        return self.title_input.text().strip(), {
+            "canvas_width": int(width),
+            "canvas_height": int(height),
+            "author": self.author_input.text().strip(),
+            "description": self.description_input.toPlainText().strip(),
+            "window_title": self.window_title_input.text().strip(),
+            "background_color": self.bg_color_input.text().strip().upper(),
+            "autosave_enabled": self.autosave_check.isChecked(),
+            "autosave_interval_sec": int(self.autosave_interval_spin.value()),
+        }
+
+
 class MakerWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, config_path: Path | str | None = None):
         super().__init__()
+        self._config_path = config_path
+        self._persist_config = (
+            config_path is not None
+            or bool(os.environ.get("GALGAME_MAKER_CONFIG_PATH"))
+            or os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        )
+        self.studio_config = (
+            load_studio_config(config_path)
+            if self._persist_config
+            else {
+                "workspace_dir": None,
+                "recent_projects": [],
+                "studio_theme": "light",
+                "studio_mode": "standard",
+            }
+        )
+        self.studio_theme = self.studio_config.get("studio_theme", "light")
+
         self.root: Path | None = None
         self.project: dict | None = None
         self.editor: ProjectEditor | None = None
+        self._is_bundled_example = False
         self.dirty = False
+        self.undo_history = UndoHistory()
+        self._restoring_history = False
         self.preview_window: PlayerWindow | None = None
         self.branch_cache = BranchCheckCache()
         self._branch_worker: BranchCheckWorker | None = None
@@ -329,15 +330,33 @@ class MakerWindow(QMainWindow):
         self.branch_check_timer.setSingleShot(True)
         self.branch_check_timer.setInterval(300)
         self.branch_check_timer.timeout.connect(self._start_background_branch_check)
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.timeout.connect(self._perform_autosave)
         self.setWindowTitle("GalGame Maker")
-        self.resize(1360, 860)
-        self.setStyleSheet(MAKER_STYLESHEET)
+        self.resize(1420, 900)
         self.live_preview_window = LivePreviewWindow(self)
         self.live_preview = self.live_preview_window.stage
+        self.live_preview.sprite_selected.connect(self._on_stage_sprite_selected)
+        self.live_preview.sprite_placement_changed.connect(self._on_stage_sprite_moved)
+        self.live_preview.dialogue_activated.connect(self._on_stage_dialogue_activated)
         self._make_menu()
+
+        self.root_stack = QStackedWidget()
+        self.setCentralWidget(self.root_stack)
+
+        self.welcome_hub = WelcomeHubWidget(self.studio_config, parent=self)
+        self.welcome_hub.project_opened.connect(self.set_project)
+        self.welcome_hub.workspace_changed.connect(self._on_workspace_changed)
+        self.welcome_hub.theme_toggle_requested.connect(self.toggle_studio_theme)
+        self.root_stack.addWidget(self.welcome_hub)
+
+        self.workspace_widget = QWidget()
+        workspace_layout = QVBoxLayout(self.workspace_widget)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+
         tabs = QTabWidget()
-        self.setCentralWidget(tabs)
-        tabs.addTab(self._make_story_tab(), "剧情")
+        tabs.addTab(self._make_story_tab(), "剧本")
         self.asset_panel = AssetPanel(self)
         tabs.addTab(self.asset_panel, "素材")
         self.character_panel = CharacterPanel(self)
@@ -348,27 +367,153 @@ class MakerWindow(QMainWindow):
         tabs.addTab(self.theme_panel, "界面主题")
         self.version_panel = VersionPanel(self)
         tabs.addTab(self.version_panel, "版本管理")
+        tabs.tabBar().hide()
         self.tabs = tabs
+
+        self.studio_header = self._build_studio_header(tabs)
+        workspace_layout.addWidget(self.studio_header)
+        workspace_layout.addWidget(tabs, 1)
+        tabs.currentChanged.connect(self._sync_nav_pills)
+        self.root_stack.addWidget(self.workspace_widget)
+        self.root_stack.setCurrentWidget(self.welcome_hub)
+
+        self.autosave_status_label = QLabel("自动保存：未打开项目")
+        self.statusBar().addWidget(self.autosave_status_label)
         self.branch_status_label = QLabel("分支检查：未打开项目")
         self.statusBar().addPermanentWidget(self.branch_status_label)
+        self.apply_studio_theme(self.studio_theme, persist=False)
         self.update_title()
+
+    def _build_studio_header(self, tabs: QTabWidget) -> QFrame:
+        header = QFrame()
+        header.setProperty("studioHeader", True)
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(8)
+
+        self.home_nav_btn = QPushButton("< 首页")
+        self.home_nav_btn.setProperty("pill", True)
+        self.home_nav_btn.clicked.connect(self.return_to_home)
+        layout.addWidget(self.home_nav_btn)
+
+        self.header_project_label = QLabel("未打开项目")
+        self.header_project_label.setStyleSheet("font-weight: bold; font-size: 13px;")
+        layout.addWidget(self.header_project_label)
+        layout.addStretch(1)
+
+        self._nav_buttons: list[QPushButton] = []
+        for idx in range(tabs.count()):
+            btn = QPushButton(tabs.tabText(idx))
+            btn.setProperty("navPill", True)
+            btn.setProperty("active", idx == 0)
+            btn.clicked.connect(lambda _=False, target=idx: self.tabs.setCurrentIndex(target))
+            self._nav_buttons.append(btn)
+            layout.addWidget(btn)
+
+        layout.addStretch(1)
+
+        self.header_search_btn = QPushButton("🔍 搜索")
+        self.header_search_btn.setProperty("pill", True)
+        self.header_search_btn.setToolTip("快速检索项目内容 (Ctrl+F)")
+        self.header_search_btn.clicked.connect(self.focus_quick_search)
+        layout.addWidget(self.header_search_btn)
+
+        self.project_settings_btn = QPushButton("⚙ 项目设置")
+        self.project_settings_btn.setProperty("pill", True)
+        self.project_settings_btn.clicked.connect(self.open_project_settings)
+        layout.addWidget(self.project_settings_btn)
+
+        self.theme_toggle_btn = QPushButton("🌙 深色")
+        self.theme_toggle_btn.setProperty("pill", True)
+        self.theme_toggle_btn.setToolTip("切换浅色 / 深色工作室主题")
+        self.theme_toggle_btn.clicked.connect(self.toggle_studio_theme)
+        layout.addWidget(self.theme_toggle_btn)
+
+        self.header_run_btn = QPushButton("▶ 试玩")
+        self.header_run_btn.setProperty("primaryRun", True)
+        self.header_run_btn.setToolTip("从开场节点运行完整预览 (F5)")
+        self.header_run_btn.clicked.connect(self.preview)
+        layout.addWidget(self.header_run_btn)
+        return header
+
+    def _sync_nav_pills(self, current_index: int) -> None:
+        for idx, btn in enumerate(getattr(self, "_nav_buttons", [])):
+            btn.setProperty("active", idx == current_index)
+            repolish(btn)
+
+    def _save_studio_config(self) -> None:
+        if self._persist_config:
+            save_studio_config(self.studio_config, self._config_path)
+
+    def _on_workspace_changed(self, workspace_dir: str) -> None:
+        self.studio_config["workspace_dir"] = workspace_dir
+        self._save_studio_config()
+
+    def apply_studio_theme(self, theme: str, *, persist: bool = True) -> None:
+        normalized = "dark" if theme == "dark" else "light"
+        self.studio_theme = normalized
+        self.studio_config["studio_theme"] = normalized
+        stylesheet = get_studio_stylesheet(normalized)
+        self.setStyleSheet(stylesheet)
+        self.live_preview_window.setStyleSheet(stylesheet)
+        if hasattr(self, "graph"):
+            self.graph.dark = normalized == "dark"
+            self.graph.viewport().update()
+        if hasattr(self, "theme_toggle_btn"):
+            self.theme_toggle_btn.setText("☀ 浅色" if normalized == "dark" else "🌙 深色")
+        if hasattr(self, "welcome_hub"):
+            self.welcome_hub.set_theme_label(normalized)
+        self._sync_nav_pills(self.tabs.currentIndex() if hasattr(self, "tabs") else 0)
+        if persist:
+            self._save_studio_config()
+
+    def toggle_studio_theme(self) -> None:
+        self.apply_studio_theme("dark" if self.studio_theme != "dark" else "light")
 
     def _make_menu(self):
         file_menu = self.menuBar().addMenu("项目")
-        for label, handler in (
-            ("新建", self.new_project),
-            ("打开", self.open_project),
-            ("保存", self.save),
-            ("创建版本快照", lambda: self.version_panel.create_snapshot()),
-            ("实时画面预览窗口", self.open_live_preview),
-            ("运行预览", self.preview),
-            ("调试预览", self.preview_debug),
-            ("生成片尾报幕", self.generate_credits),
-            ("导出游戏", self.export),
+        for label, handler, shortcut in (
+            ("返回首页", self.return_to_home, None),
+            ("新建", self.new_project, None),
+            ("打开", self.open_project, None),
+            ("保存", self.save, QKeySequence.StandardKey.Save),
+            ("项目设置", self.open_project_settings, None),
+            ("创建版本快照", lambda: self.version_panel.create_snapshot(), None),
+            ("实时画面预览窗口", self.open_live_preview, None),
+            ("运行预览", self.preview, "F5"),
+            ("从当前节点运行预览", self.preview_from_current_node, "Shift+F5"),
+            ("调试预览", self.preview_debug, None),
+            ("生成片尾报幕", self.generate_credits, None),
+            ("导出游戏", self.export, None),
         ):
             action = QAction(label, self)
+            if shortcut is not None:
+                action.setShortcut(shortcut)
             action.triggered.connect(handler)
             file_menu.addAction(action)
+
+        edit_menu = self.menuBar().addMenu("编辑")
+        self.undo_action = QAction("撤销", self)
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.undo_action.triggered.connect(self.undo)
+        self.undo_action.setEnabled(False)
+        edit_menu.addAction(self.undo_action)
+
+        self.redo_action = QAction("重做", self)
+        self.redo_action.setShortcuts([QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Y")])
+        self.redo_action.triggered.connect(self.redo)
+        self.redo_action.setEnabled(False)
+        edit_menu.addAction(self.redo_action)
+
+        edit_menu.addSeparator()
+        batch_action = QAction("批量剧本写作（写作即创作）", self)
+        batch_action.triggered.connect(self.open_batch_script_dialog)
+        edit_menu.addAction(batch_action)
+
+        search_action = QAction("快速检索项目内容", self)
+        search_action.setShortcut(QKeySequence.StandardKey.Find)
+        search_action.triggered.connect(self.focus_quick_search)
+        edit_menu.addAction(search_action)
 
     def _make_story_tab(self):
         container = QWidget()
@@ -376,27 +521,70 @@ class MakerWindow(QMainWindow):
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        toolbar.setSpacing(5)
+
+        def _add_sep():
+            sep = QFrame()
+            sep.setProperty("toolbarSep", True)
+            sep.setFixedHeight(22)
+            toolbar.addWidget(sep)
+
+        self.undo_btn = QPushButton("撤销")
+        self.undo_btn.setToolTip("撤销上一步编辑 (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo)
+        toolbar.addWidget(self.undo_btn)
+
+        self.redo_btn = QPushButton("重做")
+        self.redo_btn.setToolTip("重做编辑 (Ctrl+Y)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self.redo)
+        toolbar.addWidget(self.redo_btn)
+        _add_sep()
+
         for label, handler in (
             ("新建节点", self.add_node),
             ("改名", self.rename_node),
             ("复制", self.copy_node),
             ("删除", self.delete_node),
             ("连接节点", self.connect_nodes),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(handler)
+            toolbar.addWidget(button)
+        _add_sep()
+
+        for label, handler in (
             ("设为开场", self.set_start),
             ("设为/取消结局", self.set_ending),
             ("片尾视频", self.set_credits_video),
             ("全局变量", self.manage_variables),
             ("检查分支", self.retry_branch_check),
-            ("实时预览窗口", self.open_live_preview),
-            ("运行预览", self.preview),
-            ("调试预览", self.preview_debug),
         ):
             button = QPushButton(label)
             if label == "设为/取消结局":
                 button.setToolTip("没有后继连接的终点（叶节点）可设为结局；播完演出后自动结束故事")
-            if label in {"实时预览窗口", "运行预览"}:
-                button.setProperty("accent", True)
+            button.clicked.connect(handler)
+            toolbar.addWidget(button)
+        _add_sep()
+
+        self.toggle_embedded_btn = QPushButton("内嵌预览")
+        self.toggle_embedded_btn.setCheckable(True)
+        self.toggle_embedded_btn.setChecked(True)
+        self.toggle_embedded_btn.setToolTip("展开/折叠剧情页内嵌的所见即所得舞台预览")
+        self.toggle_embedded_btn.toggled.connect(self._toggle_embedded_preview)
+        toolbar.addWidget(self.toggle_embedded_btn)
+
+        for label, handler, prop, tip in (
+            ("独立预览窗", self.open_live_preview, "accent", "在独立浮动窗口打开实时画面预览"),
+            ("运行预览 F5", self.preview, "primaryRun", "从开场节点运行完整预览 (F5)"),
+            ("从当前节点试玩", self.preview_from_current_node, "accent", "从当前选中节点立即试玩 (Shift+F5)"),
+            ("调试预览", self.preview_debug, None, "自定义起始节点与初始变量运行调试"),
+        ):
+            button = QPushButton(label)
+            if prop:
+                button.setProperty(prop, True)
+            button.setToolTip(tip)
             button.clicked.connect(handler)
             toolbar.addWidget(button)
         toolbar.addStretch()
@@ -404,6 +592,34 @@ class MakerWindow(QMainWindow):
 
         split = QSplitter()
         outer.addWidget(split, 1)
+
+        # Left column: LetsGal-style collapsible WYSIWYG embedded stage + Node Graph
+        left_split = QSplitter(Qt.Orientation.Vertical)
+
+        self.embedded_stage_box = QFrame()
+        self.embedded_stage_box.setProperty("studioCard", True)
+        stage_layout = QVBoxLayout(self.embedded_stage_box)
+        stage_layout.setContentsMargins(8, 6, 8, 6)
+        stage_layout.setSpacing(4)
+        stage_header = QHBoxLayout()
+        self.embedded_step_label = QLabel("所见即所得舞台预览 · 拖拽立绘调位 · 滚轮缩放 · 双击对话框编辑")
+        self.embedded_step_label.setProperty("sectionTitle", True)
+        stage_header.addWidget(self.embedded_step_label, 1)
+        prev_step_btn = QPushButton("◀ 上一步")
+        prev_step_btn.setProperty("pill", True)
+        prev_step_btn.clicked.connect(lambda: self.step_live_preview(-1))
+        stage_header.addWidget(prev_step_btn)
+        next_step_btn = QPushButton("下一步 ▶")
+        next_step_btn.setProperty("pill", True)
+        next_step_btn.clicked.connect(lambda: self.step_live_preview(1))
+        stage_header.addWidget(next_step_btn)
+        stage_layout.addLayout(stage_header)
+        self.embedded_preview = LiveStagePreview(interactive=True)
+        self.embedded_preview.sprite_selected.connect(self._on_stage_sprite_selected)
+        self.embedded_preview.sprite_placement_changed.connect(self._on_stage_sprite_moved)
+        self.embedded_preview.dialogue_activated.connect(self._on_stage_dialogue_activated)
+        stage_layout.addWidget(self.embedded_preview, 1)
+        left_split.addWidget(self.embedded_stage_box)
 
         graph_box = QWidget()
         graph_layout = QVBoxLayout(graph_box)
@@ -414,29 +630,31 @@ class MakerWindow(QMainWindow):
         self.scene = QGraphicsScene()
         self.graph = InteractiveGraphView(self.scene, dark=True)
         graph_layout.addWidget(self.graph, 1)
-        split.addWidget(graph_box)
+        left_split.addWidget(graph_box)
+        left_split.setSizes([340, 440])
+        split.addWidget(left_split)
 
         side = QWidget()
-        side.setMinimumWidth(360)
+        side.setMinimumWidth(420)
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(6, 0, 0, 0)
         nodes_title = QLabel("剧情节点")
         nodes_title.setProperty("sectionTitle", True)
         side_layout.addWidget(nodes_title)
         self.nodes_list = QListWidget()
-        self.nodes_list.setMaximumHeight(165)
+        self.nodes_list.setMaximumHeight(135)
         self.nodes_list.currentItemChanged.connect(self.on_node_selected)
         side_layout.addWidget(self.nodes_list)
 
         self.inspector_tabs = QTabWidget()
         side_layout.addWidget(self.inspector_tabs, 1)
 
-        # Tab 1: Playback items only (no choices mixed in)
+        # Tab 1: Playback items + LetsGal Quick Composer + Live Item Property Inspector
         items_tab = QWidget()
         items_layout = QVBoxLayout(items_tab)
-        items_layout.addWidget(QLabel("点击演出条目可在「实时预览窗口」中查看该步画面"))
+        items_layout.setSpacing(6)
         self.items_list = QListWidget()
-        self.items_list.currentRowChanged.connect(self.update_live_preview)
+        self.items_list.currentRowChanged.connect(self._on_item_row_changed)
         items_layout.addWidget(self.items_list, 1)
         item_actions = QHBoxLayout()
         for label, handler in (
@@ -454,15 +672,18 @@ class MakerWindow(QMainWindow):
         insert_button.setMenu(insert_menu)
         item_actions.insertWidget(1, insert_button)
         items_layout.addLayout(item_actions)
-        media_actions = QHBoxLayout()
-        for label, handler in (
-            ("关联对白语音", self.set_dialogue_voice),
-            ("切换立绘", self.switch_sprite),
-        ):
-            button = QPushButton(label)
-            button.clicked.connect(handler)
-            media_actions.addWidget(button)
-        items_layout.addLayout(media_actions)
+
+        self.quick_composer = QuickComposerBar(self)
+        self.quick_composer.quick_line_submitted.connect(self._on_quick_line_submitted)
+        self.quick_composer.quick_action_requested.connect(self._on_quick_action)
+        items_layout.addWidget(self.quick_composer)
+
+        self.item_inspector = ItemPropertyInspector(self)
+        self.item_inspector.item_modified.connect(self._on_inspector_item_modified)
+        self.item_inspector.voice_action_requested.connect(self.set_dialogue_voice)
+        self.item_inspector.sprite_switch_requested.connect(self.switch_sprite)
+        self.item_inspector.edit_dialog_requested.connect(self.edit_item)
+        items_layout.addWidget(self.item_inspector)
         self.inspector_tabs.addTab(items_tab, "播放顺序")
 
         # Tab 2: Node properties — choices (local choice variable) + node-local variables + globals
@@ -538,6 +759,69 @@ class MakerWindow(QMainWindow):
         split.setSizes([900, 420])
         return container
 
+    def _toggle_embedded_preview(self, checked: bool):
+        self.embedded_stage_box.setVisible(checked)
+
+    def _sync_history_controls(self):
+        can_undo = self.undo_history.can_undo
+        can_redo = self.undo_history.can_redo
+        if hasattr(self, "undo_action"):
+            self.undo_action.setEnabled(can_undo)
+        if hasattr(self, "redo_action"):
+            self.redo_action.setEnabled(can_redo)
+        if hasattr(self, "undo_btn"):
+            self.undo_btn.setEnabled(can_undo)
+        if hasattr(self, "redo_btn"):
+            self.redo_btn.setEnabled(can_redo)
+
+    def _apply_history_snapshot(self, snapshot: dict):
+        if self.project is None or self.editor is None:
+            return
+        selected_node = self.current_node()
+        selected_node_id = selected_node["id"] if selected_node else None
+        selected_row = self.items_list.currentRow()
+        self._restoring_history = True
+        try:
+            self.project.clear()
+            self.project.update(snapshot)
+            self.editor.bump_version()
+            self.dirty = True
+            self.update_title()
+            self._configure_autosave()
+            self.refresh_story(selected_node_id)
+            if selected_row >= 0 and selected_row < self.items_list.count():
+                self.items_list.setCurrentRow(selected_row)
+            self.asset_panel.refresh()
+            self.character_panel.refresh()
+            self.text_panel.refresh()
+            self.theme_panel.load_part()
+            self.quick_composer.refresh_characters(self.project.get("characters", []))
+            self.schedule_branch_check()
+        finally:
+            self._restoring_history = False
+        self._sync_history_controls()
+
+    def undo(self):
+        if self.project is None:
+            return
+        snapshot = self.undo_history.undo()
+        if snapshot is not None:
+            self._apply_history_snapshot(snapshot)
+
+    def redo(self):
+        if self.project is None:
+            return
+        snapshot = self.undo_history.redo()
+        if snapshot is not None:
+            self._apply_history_snapshot(snapshot)
+
+    def focus_quick_search(self):
+        if not self.require_project():
+            return
+        self.tabs.setCurrentWidget(self.text_panel)
+        self.text_panel.query.setFocus()
+        self.text_panel.query.selectAll()
+
     def open_live_preview(self):
         self.update_live_preview()
         self.live_preview_window.show()
@@ -558,11 +842,17 @@ class MakerWindow(QMainWindow):
     def update_title(self):
         title = self.project["title"] if self.project else "未打开项目"
         self.setWindowTitle(f"GalGame Maker · {title}{' *' if self.dirty else ''}")
+        if hasattr(self, "header_project_label"):
+            self.header_project_label.setText(f"{title}{' *' if self.dirty else ''}")
 
-    def mark_dirty(self):
+    def mark_dirty(self, coalesce_key: str | None = None):
         self.dirty = True
         if self.editor is not None:
             self.editor.bump_version()
+        if self.project is not None and not self._restoring_history:
+            self.undo_history.record(self.project, coalesce_key=coalesce_key)
+            self._sync_history_controls()
+            self.quick_composer.refresh_characters(self.project.get("characters", []))
         self.update_title()
         if self.project is not None:
             self.schedule_branch_check()
@@ -573,7 +863,21 @@ class MakerWindow(QMainWindow):
         QMessageBox.information(self, "项目", "请先新建或打开项目")
         return False
 
+    def require_writable_project(self, action_label: str = "修改工程文件") -> bool:
+        if not self.require_project():
+            return False
+        if not self._is_bundled_example:
+            return True
+        QMessageBox.information(
+            self,
+            "只读示例项目",
+            f"内置示例为只读模式，不能在示例目录中执行「{action_label}」。\n"
+            "请先按 Ctrl+S 另存为可编辑副本，或通过「新建工程 -> 示例短篇模板」创建独立工程。",
+        )
+        return False
+
     def _change_project(self) -> bool:
+        self.autosave_timer.stop()
         if self.dirty:
             result = QMessageBox.question(
                 self, "未保存修改", "当前项目有未保存的修改，是否先保存？",
@@ -582,43 +886,147 @@ class MakerWindow(QMainWindow):
                 | QMessageBox.StandardButton.Cancel,
             )
             if result == QMessageBox.StandardButton.Cancel:
+                self._configure_autosave()
                 return False
-            if result == QMessageBox.StandardButton.Yes and not self.save():
-                return False
+            if result == QMessageBox.StandardButton.Yes:
+                if not self.save():
+                    self._configure_autosave()
+                    return False
+            elif result == QMessageBox.StandardButton.No:
+                self._unload_project()
+                return True
         return True
+
+    def _unload_project(self):
+        if self.project is None and self.root is None:
+            return
+        self.autosave_timer.stop()
+        self._stop_branch_worker()
+        if self.editor is not None:
+            self.editor.close()
+            self.editor = None
+        self.asset_panel.stop_media()
+        preview_win = getattr(self, "preview_window", None)
+        if preview_win is not None:
+            preview_win.close()
+            self.preview_window = None
+        self.live_preview_window.hide()
+        self.live_preview.clear_cache()
+        self.embedded_preview.clear_cache()
+        self.branch_cache.clear()
+        self.root = None
+        self.project = None
+        self._is_bundled_example = False
+        self.dirty = False
+        self.undo_history.reset(None)
+        self._sync_history_controls()
+        self.quick_composer.refresh_characters([])
+        self.refresh_story()
+        self.asset_panel.refresh()
+        self.character_panel.refresh()
+        self.text_panel.refresh()
+        self.version_panel.refresh()
+        self.update_title()
+        self._configure_autosave()
 
     def new_project(self):
         if not self._change_project():
             return
-        root = QFileDialog.getExistingDirectory(self, "选择新项目文件夹的上级目录")
-        if not root:
+        self._unload_project()
+        self.welcome_hub.start_wizard()
+        self.root_stack.setCurrentWidget(self.welcome_hub)
+
+    def return_to_home(self):
+        if not self._change_project():
             return
-        title, accepted = QInputDialog.getText(self, "新建项目", "作品标题")
-        if not accepted or not title.strip():
+        self._unload_project()
+        self.welcome_hub.refresh_projects(self.studio_config)
+        self.welcome_hub.show_home()
+        self.root_stack.setCurrentWidget(self.welcome_hub)
+
+    def open_project_settings(self):
+        if not self.require_project():
             return
-        folder, accepted = QInputDialog.getText(self, "新建项目", "项目文件夹名称", text=title)
-        if not accepted or not folder.strip() or folder in {".", ".."} or Path(folder).name != folder:
+        dialog = ProjectSettingsDialog(self.project, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        new_title, new_settings = dialog.result_title_and_settings()
+        self.project["title"] = new_title
+        self.project["settings"] = new_settings
+        self.mark_dirty()
+        self._configure_autosave()
+        self.update_live_preview()
+        if self._persist_config and self.root is not None:
+            record_recent_project(self.studio_config, self.root, new_title)
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
+
+    def _configure_autosave(self):
+        if self.project is None:
+            self.autosave_timer.stop()
+            self.autosave_status_label.setText("自动保存：未打开项目")
+            return
+        if self._is_bundled_example:
+            self.autosave_timer.stop()
+            self.autosave_status_label.setText("只读示例模式（已关闭自动保存）")
+            return
+        settings = normalized_project_settings(self.project)
+        if settings["autosave_enabled"]:
+            interval_ms = max(10, int(settings["autosave_interval_sec"])) * 1000
+            self.autosave_timer.start(interval_ms)
+            self.autosave_status_label.setText("自动保存已开启")
+        else:
+            self.autosave_timer.stop()
+            self.autosave_status_label.setText("自动保存已关闭")
+
+    def _perform_autosave(self) -> bool:
+        if self.project is None or self.root is None or not self.dirty or self._is_bundled_example:
+            return False
         try:
-            project_root = Path(root) / folder
-            project = create_project(project_root, title.strip())
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "创建失败", str(error))
-            return
-        self.set_project(project_root, project)
+            save_project(
+                self.root,
+                self.project,
+                record_version=True,
+                version_label="自动保存",
+                auto_version=True,
+                skip_if_unchanged=True,
+                max_auto_versions=20,
+                verify_existing_blobs=False,
+            )
+        except (OSError, ValueError):
+            self.autosave_status_label.setText("自动保存失败")
+            return False
+        self.dirty = False
+        self.update_title()
+        self.version_panel.refresh()
+        stamp = datetime.now().strftime("%H:%M")
+        self.autosave_status_label.setText(f"自动保存已开启 · 已于 {stamp} 保存")
+        return True
 
     def open_project(self):
         if not self._change_project():
             return
-        folder = QFileDialog.getExistingDirectory(self, "打开项目文件夹")
-        if not folder:
-            return
+        self.autosave_timer.stop()
         try:
-            project = load_project(folder)
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "打开失败", str(error))
-            return
-        self.set_project(Path(folder), project)
+            folder = QFileDialog.getExistingDirectory(self, "打开项目文件夹")
+            if not folder:
+                if self.project is None:
+                    self.welcome_hub.refresh_projects(self.studio_config)
+                    self.welcome_hub.show_home()
+                    self.root_stack.setCurrentWidget(self.welcome_hub)
+                return
+            try:
+                project = load_project(folder)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "打开失败", str(error))
+                if self.project is None:
+                    self.welcome_hub.refresh_projects(self.studio_config)
+                    self.welcome_hub.show_home()
+                    self.root_stack.setCurrentWidget(self.welcome_hub)
+                return
+            self.set_project(Path(folder), project)
+        finally:
+            self._configure_autosave()
 
     def set_project(self, root: Path, project: dict):
         self._stop_branch_worker()
@@ -626,21 +1034,35 @@ class MakerWindow(QMainWindow):
             self.editor.close()
         self.branch_cache.clear()
         self.live_preview.clear_cache()
+        self.embedded_preview.clear_cache()
         self.root = root
         self.project = project
+        try:
+            self._is_bundled_example = is_bundled_example_path(root)
+        except OSError:
+            self._is_bundled_example = False
         self.editor = ProjectEditor(
             project,
-            index_path=root / ".cache" / "search_index.sqlite",
+            index_path=None if self._is_bundled_example else root / ".cache" / "search_index.sqlite",
         )
         self.editor.sync_search_index(force_version=True)
+        self.undo_history.reset(project)
+        self._sync_history_controls()
         self.dirty = False
         self.update_title()
+        self.quick_composer.refresh_characters(project.get("characters", []))
         self.refresh_story()
         self.asset_panel.refresh()
         self.character_panel.refresh()
         self.text_panel.refresh()
         self.theme_panel.load_part()
         self.version_panel.refresh()
+        self.root_stack.setCurrentWidget(self.workspace_widget)
+        self._configure_autosave()
+        if self._persist_config:
+            record_recent_project(self.studio_config, root, project["title"])
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
         self.schedule_branch_check()
 
     def _stop_branch_worker(self):
@@ -731,15 +1153,93 @@ class MakerWindow(QMainWindow):
         else:
             self.branch_status_label.setText(f"分支检查：全部通过（{len(nodes)} 节点）")
 
+    def save_copy_to(self, target_dir: Path | str) -> bool:
+        if not self.require_project() or self.project is None or self.root is None:
+            return False
+        dest = Path(target_dir)
+        try:
+            if is_bundled_example_path(dest):
+                QMessageBox.warning(self, "另存失败", "不能覆盖内置示例项目目录或其子目录，请选择其他文件夹。")
+                return False
+        except OSError as error:
+            QMessageBox.warning(self, "另存失败", f"无法解析目标路径：{error}")
+            return False
+        if dest.exists():
+            if not dest.is_dir() or any(dest.iterdir()):
+                QMessageBox.warning(self, "另存失败", "目标位置已存在文件或非空文件夹，请选择空白目录。")
+                return False
+        created_dest = not dest.exists()
+        try:
+            shutil.copytree(
+                self.root,
+                dest,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".versions", ".cache"),
+            )
+            save_project(
+                dest,
+                self.project,
+                record_version=True,
+                version_label="保存快照",
+                auto_version=False,
+                skip_if_unchanged=True,
+            )
+        except (OSError, ValueError) as error:
+            if created_dest and dest.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            elif dest.is_dir():
+                for child in list(dest.iterdir()):
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+            QMessageBox.warning(self, "另存失败", str(error))
+            return False
+        self.root = dest.resolve()
+        self._is_bundled_example = False
+        if self.editor is not None:
+            self.editor.close()
+        self.editor = ProjectEditor(
+            self.project,
+            index_path=self.root / ".cache" / "search_index.sqlite",
+        )
+        self.editor.sync_search_index(force_version=True)
+        self.dirty = False
+        self.update_title()
+        self._configure_autosave()
+        self.live_preview.clear_cache()
+        self.embedded_preview.clear_cache()
+        self.asset_panel.refresh()
+        self.character_panel.refresh()
+        self.text_panel.refresh()
+        self.version_panel.refresh()
+        self.update_live_preview()
+        if self._persist_config:
+            record_recent_project(self.studio_config, self.root, self.project["title"])
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
+        return True
+
     def save(self) -> bool:
         if not self.require_project():
             return False
+        if self._is_bundled_example:
+            QMessageBox.information(
+                self,
+                "只读示例项目",
+                "内置示例为只读模式，不能直接覆盖原示例目录。\n请选择一个新的空白文件夹另存为可编辑副本。",
+            )
+            folder = QFileDialog.getExistingDirectory(self, "另存示例项目副本")
+            if not folder:
+                return False
+            return self.save_copy_to(Path(folder))
         try:
             save_project(
                 self.root,
                 self.project,
                 record_version=True,
                 version_label="保存快照",
+                auto_version=False,
                 skip_if_unchanged=True,
             )
         except (OSError, ValueError) as error:
@@ -748,6 +1248,10 @@ class MakerWindow(QMainWindow):
         self.dirty = False
         self.update_title()
         self.version_panel.refresh()
+        if self._persist_config and self.root is not None and self.project is not None:
+            record_recent_project(self.studio_config, self.root, self.project["title"])
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
         return True
 
     def current_node(self) -> dict | None:
@@ -878,8 +1382,11 @@ class MakerWindow(QMainWindow):
             self.global_vars_list.clear()
             self.edges_list.clear()
             self.leaf_hint.clear()
+            self.item_inspector.load_item(None, [], [])
             self.live_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
+            self.embedded_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
             self.live_preview_window.step_label.setText("未选中节点")
+            self.embedded_step_label.setText("所见即所得舞台预览 · 未选中节点")
             return
         for item in node["items"]:
             row = QListWidgetItem(self._format_item_label(item))
@@ -889,7 +1396,7 @@ class MakerWindow(QMainWindow):
         if self.items_list.count():
             self.items_list.setCurrentRow(self.items_list.count() - 1 if item_row is None else item_row)
         else:
-            self.update_live_preview()
+            self._on_item_row_changed(-1)
         self.refresh_node_variables(node)
         self.refresh_edges(node)
 
@@ -924,11 +1431,144 @@ class MakerWindow(QMainWindow):
                 row.setData(Qt.ItemDataRole.UserRole, var["id"])
                 self.global_vars_list.addItem(row)
 
+    def _on_item_row_changed(self, row: int = -1):
+        node = self.current_node()
+        if node is not None and self.project is not None and 0 <= row < len(node["items"]):
+            self.item_inspector.load_item(
+                node["items"][row],
+                self.project.get("characters", []),
+                self.project.get("assets", []),
+            )
+        else:
+            self.item_inspector.load_item(
+                None,
+                self.project.get("characters", []) if self.project else [],
+                self.project.get("assets", []) if self.project else [],
+            )
+        self.update_live_preview()
+
+    def _on_inspector_item_modified(self, item_id: str):
+        node = self.current_node()
+        if node is None:
+            return
+        for idx, entry in enumerate(node["items"]):
+            if entry["id"] == item_id:
+                row_item = self.items_list.item(idx)
+                if row_item is not None:
+                    row_item.setText(self._format_item_label(entry))
+                break
+        coalesce_key = getattr(self.item_inspector, "last_change_key", None)
+        self.mark_dirty(coalesce_key=coalesce_key)
+        self.update_live_preview()
+
+    def _on_stage_sprite_selected(self, slot: str, item_id: str):
+        node = self.current_node()
+        if node is None or not item_id:
+            return
+        for idx, entry in enumerate(node["items"]):
+            if entry["id"] == item_id:
+                if self.items_list.currentRow() != idx:
+                    self.items_list.setCurrentRow(idx)
+                break
+
+    def _on_stage_sprite_moved(self, slot: str, item_id: str, placement: dict):
+        node = self.current_node()
+        if node is None or self.project is None:
+            return
+        target = None
+        if item_id:
+            target = next((it for it in node["items"] if it["id"] == item_id), None)
+        if target is None:
+            # Fallback to the latest show_sprite in this slot up to current step.
+            row_idx = self.items_list.currentRow()
+            limit = len(node["items"]) if row_idx < 0 else row_idx + 1
+            for it in reversed(node["items"][:limit]):
+                if it["type"] == "show_sprite" and it.get("slot") == slot:
+                    target = it
+                    break
+        if target is None:
+            return
+        target["placement"] = dict(placement)
+        self.mark_dirty(coalesce_key=f"stage_move:{target['id']}")
+        # Keep inspector spinboxes synced if this sprite item is currently selected.
+        row = self.items_list.currentRow()
+        if 0 <= row < len(node["items"]) and node["items"][row]["id"] == target["id"]:
+            self.item_inspector.load_item(
+                target, self.project.get("characters", []), self.project.get("assets", [])
+            )
+        self.update_live_preview()
+
+    def _on_stage_dialogue_activated(self):
+        self.inspector_tabs.setCurrentIndex(0)
+        self.item_inspector.focus_text_editor()
+
+    def _on_quick_line_submitted(self, character_id: str | None, text: str):
+        if not self.require_project():
+            return
+        node = self.current_node()
+        if node is None:
+            node = self.editor.add_node("开场")
+            self.refresh_story(node["id"])
+        if character_id:
+            self.editor.add_item(node["id"], "dialogue", character_id=character_id, text=text)
+        else:
+            self.editor.add_item(node["id"], "narration", text=text)
+        self.mark_dirty()
+        new_row = len(node["items"]) - 1
+        self.on_node_selected(None, None, item_row=new_row)
+        self.draw_graph()
+
+    def _on_quick_action(self, action_id: str):
+        if not self.require_project():
+            return
+        if action_id == "batch_script":
+            self.open_batch_script_dialog()
+            return
+        if self.current_node() is None:
+            node = self.editor.add_node("开场")
+            self.refresh_story(node["id"])
+        self.add_item(preset_kind=action_id)
+
+    def open_batch_script_dialog(self):
+        if not self.require_project():
+            return
+        node = self.current_node()
+        if node is None:
+            node = self.editor.add_node("开场")
+            self.refresh_story(node["id"])
+        dialog = BatchScriptDialog(self.project.get("characters", []), parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        lines = dialog.parsed_lines()
+        if not lines:
+            return
+        insert_at = None
+        if dialog.insert_after_check.isChecked() and self.items_list.currentRow() >= 0:
+            insert_at = self.items_list.currentRow() + 1
+        created_items, created_chars = apply_quick_script(
+            self.editor,
+            node["id"],
+            lines,
+            create_missing_characters=dialog.auto_create_check.isChecked(),
+            insert_at=insert_at,
+        )
+        if not created_items:
+            return
+        self.mark_dirty()
+        if created_chars:
+            self.character_panel.refresh()
+        self.quick_composer.refresh_characters(self.project.get("characters", []))
+        target_row = (insert_at + len(created_items) - 1) if insert_at is not None else (len(node["items"]) - 1)
+        self.on_node_selected(None, None, item_row=target_row)
+        self.draw_graph()
+
     def update_live_preview(self, *_):
         node = self.current_node()
         if node is None or self.project is None:
             self.live_preview.set_state(self.root, self.project, None, {})
+            self.embedded_preview.set_state(self.root, self.project, None, {})
             self.live_preview_window.step_label.setText("未选中节点")
+            self.embedded_step_label.setText("所见即所得舞台预览 · 未选中节点")
             return
         items = node["items"]
         row_idx = self.items_list.currentRow()
@@ -947,8 +1587,9 @@ class MakerWindow(QMainWindow):
                 bg_id = item.get("asset_id")
             elif kind == "show_sprite":
                 sprites[item["slot"]] = {
+                    "item_id": item["id"],
                     "asset_id": item["asset_id"],
-                    "placement": item.get("placement"),
+                    "placement": deepcopy(item.get("placement")),
                 }
             elif kind == "hide_sprite":
                 sprites.pop(item["slot"], None)
@@ -963,8 +1604,13 @@ class MakerWindow(QMainWindow):
         if not items:
             hint = f"节点「{node['name']}」（暂无演出条目）"
         self.live_preview_window.step_label.setText(hint)
+        self.embedded_step_label.setText(f"舞台预览 · {hint}")
         self.live_preview.set_state(
             self.root, self.project, bg_id, sprites,
+            speaker=speaker, dialogue_text=text, status_hint=hint, choices=show_choices,
+        )
+        self.embedded_preview.set_state(
+            self.root, self.project, bg_id, deepcopy(sprites),
             speaker=speaker, dialogue_text=text, status_hint=hint, choices=show_choices,
         )
 
@@ -1597,7 +2243,7 @@ class MakerWindow(QMainWindow):
         return dialog.selected_asset_id, True
 
     def generate_credits(self):
-        if not self.require_project():
+        if not self.require_writable_project("生成片尾视频"):
             return
         from .maker_credits import CreditsDialog
 
@@ -1648,7 +2294,7 @@ class MakerWindow(QMainWindow):
             return
         self.add_item(index=row + offset)
 
-    def add_item(self, *, index: int | None = None):
+    def add_item(self, *, index: int | None = None, preset_kind: str | None = None):
         node = self.current_node()
         if node is None:
             return
@@ -1656,13 +2302,16 @@ class MakerWindow(QMainWindow):
             "dialogue", "narration", "set_background", "show_sprite",
             "hide_sprite", "play_bgm", "stop_bgm", "play_sfx",
         ]
-        kind_labels = [f"{ITEM_TYPE_LABELS[k]} ({k})" for k in kinds]
-        selected_label, accepted = QInputDialog.getItem(
-            self, "添加演出", "类型", kind_labels, editable=False,
-        )
-        if not accepted:
-            return
-        kind = kinds[kind_labels.index(selected_label)]
+        if preset_kind in kinds:
+            kind = preset_kind
+        else:
+            kind_labels = [f"{ITEM_TYPE_LABELS[k]} ({k})" for k in kinds]
+            selected_label, accepted = QInputDialog.getItem(
+                self, "添加演出", "类型", kind_labels, editable=False,
+            )
+            if not accepted:
+                return
+            kind = kinds[kind_labels.index(selected_label)]
         fields = {}
         if kind in {"dialogue", "narration"}:
             text, accepted = QInputDialog.getMultiLineText(self, "文本", "正文")
@@ -1867,6 +2516,28 @@ class MakerWindow(QMainWindow):
         self.preview_window = PlayerWindow(game, self.root, autosave=False)
         self.preview_window.show()
 
+    def preview_from_current_node(self):
+        """LetsGal-style Shift+F5 instant playtest starting from the selected node."""
+        if not self.require_project():
+            return
+        node = self.current_node()
+        if node is None:
+            QMessageBox.information(self, "试玩预览", "请先选择一个剧情节点")
+            return
+        try:
+            game = compile_game(self.project, self.root, branch_cache=self.branch_cache)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "无法预览", str(error))
+            return
+        self.preview_window = PlayerWindow(
+            game,
+            self.root,
+            start_node_id=node["id"],
+            auto_start=True,
+            autosave=False,
+        )
+        self.preview_window.show()
+
     def preview_debug(self):
         if not self.require_project():
             return
@@ -1935,22 +2606,31 @@ class MakerWindow(QMainWindow):
         )
         if not accepted or not name.strip() or name in {".", ".."} or Path(name).name != name:
             return
+        export_dest = Path(target) / name
+        try:
+            if is_bundled_example_path(export_dest) or is_bundled_example_path(target):
+                QMessageBox.warning(self, "导出失败", "不能导出到内置示例项目目录或其子目录，请选择其他位置。")
+                return
+        except OSError as error:
+            QMessageBox.warning(self, "导出失败", f"无法解析导出路径：{error}")
+            return
         if getattr(sys, "frozen", False):
             player = Path(sys._MEIPASS) / "player_bundle"
         else:
             player = Path(__file__).resolve().parent.parent / "dist" / "GalGamePlayer"
         try:
             export_game(
-                self.project, self.root, Path(target) / name, player,
+                self.project, self.root, export_dest, player,
                 branch_cache=self.branch_cache,
             )
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "导出失败", str(error))
             return
-        QMessageBox.information(self, "导出完成", str(Path(target) / name))
+        QMessageBox.information(self, "导出完成", str(export_dest))
 
     def closeEvent(self, event):
         if self._change_project():
+            self.autosave_timer.stop()
             self._stop_branch_worker()
             if self.editor is not None:
                 self.editor.close()

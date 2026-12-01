@@ -649,7 +649,7 @@ class AssetPanel(QWidget):
         self.preview()
 
     def import_file(self):
-        if not self.window.require_project():
+        if not self.window.require_writable_project("导入素材"):
             return
         filenames, _ = QFileDialog.getOpenFileNames(
             self, "导入素材（可多选批量导入）",
@@ -837,6 +837,8 @@ class AssetPanel(QWidget):
         self.refresh()
 
     def replace_file(self):
+        if not self.window.require_writable_project("替换素材"):
+            return
         asset = self.selected_asset()
         if asset is None:
             return

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from .maker_assets import KIND_LABELS
 from .project import MUSIC_KINDS, import_asset, resolve_asset_path
+from .studio_config import is_bundled_example_path
 
 WIDTH, HEIGHT = 1280, 720
 TAIL_SECONDS = 3
@@ -257,6 +258,8 @@ class CreditsDialog(QDialog):
                 music_seconds = decoded_audio_seconds(self.process.readAllStandardOutput().data())
                 self.start_video(music_seconds)
                 return
+            if is_bundled_example_path(self.root):
+                raise ValueError("内置示例项目为只读模式，不允许写入示例目录")
             asset = import_asset(self.root, self.project, self.video_path, "video", self.name.text().strip())
             self.asset_id = asset["id"]
             self.project.setdefault("editor", {}).setdefault("generated_credits", {})[self.asset_id] = self.settings
