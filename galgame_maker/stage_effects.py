@@ -94,14 +94,14 @@ def apply_camera_transform(
         return 0.0
     params = interpolate_camera(camera, prev_camera=prev_camera, anim_t=anim_t)
     zoom = max(0.5, min(2.5, params["zoom_pct"] / 100.0))
-    ox = params["offset_x"]
-    oy = params["offset_y"]
+    ox = params["offset_x"] * (stage_w / 1920.0)
+    oy = params["offset_y"] * (stage_h / 1080.0)
     rot = params["rotation_deg"]
     if shake_intensity > 0.0 and shake_phase > 0.0:
         decay = max(0.0, 1.0 - shake_phase)
         amp = shake_intensity * 2.2 * decay
-        ox += amp * math.sin(shake_phase * 44.0)
-        oy += amp * 0.72 * math.cos(shake_phase * 57.0)
+        ox += amp * math.sin(shake_phase * 44.0) * (stage_w / 1920.0)
+        oy += amp * 0.72 * math.cos(shake_phase * 57.0) * (stage_h / 1080.0)
     if (
         abs(zoom - 1.0) > 1e-4
         or abs(ox) > 1e-4
@@ -130,8 +130,8 @@ def invert_camera_point(
         return pt
     params = interpolate_camera(camera, anim_t=1.0)
     zoom = max(0.5, min(2.5, params["zoom_pct"] / 100.0))
-    ox = params["offset_x"]
-    oy = params["offset_y"]
+    ox = params["offset_x"] * (stage_w / 1920.0)
+    oy = params["offset_y"] * (stage_h / 1080.0)
     rot = params["rotation_deg"]
     if (
         abs(zoom - 1.0) <= 1e-4

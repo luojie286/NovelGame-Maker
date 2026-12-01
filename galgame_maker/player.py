@@ -399,6 +399,7 @@ class PlayerWindow(QMainWindow):
         auto_start: bool = False,
         *,
         autosave: bool = True,
+        allow_manual_save: bool = True,
         initial_presentation: dict | None = None,
     ):
         super().__init__()
@@ -408,6 +409,7 @@ class PlayerWindow(QMainWindow):
         self.initial_variables = initial_variables
         self.initial_presentation = initial_presentation
         self.autosave = autosave
+        self.allow_manual_save = bool(allow_manual_save)
         self.engine: StoryEngine | None = None
         window_title = (game.get("display") or {}).get("window_title") or game["title"]
         self.setWindowTitle(window_title)
@@ -607,7 +609,6 @@ class PlayerWindow(QMainWindow):
         self._wait_timer = QTimer(self)
         self._wait_timer.setSingleShot(True)
         self._wait_timer.timeout.connect(self._on_wait_finished)
-        self._pending_wait_ms = 0
         self._command_queue: deque[dict] = deque()
         self._pending_reveal_immediately = False
         self.revealed = 0
@@ -657,6 +658,10 @@ class PlayerWindow(QMainWindow):
 
     def start_new_game(self):
         self.stop_session_media()
+        if isinstance(self.initial_presentation, dict):
+            seeded = deepcopy(self.initial_presentation)
+            seeded.setdefault("sprites", {})
+            self.stage.presentation = seeded
         self.engine = StoryEngine(
             self.game,
             start_node_id=self.start_node_id,
@@ -676,7 +681,6 @@ class PlayerWindow(QMainWindow):
         self.timer.stop()
         self._effect_timer.stop()
         self._wait_timer.stop()
-        self._pending_wait_ms = 0
         self._command_queue.clear()
         self._pending_reveal_immediately = False
         self.overlay_container.setVisible(True)
@@ -734,7 +738,8 @@ class PlayerWindow(QMainWindow):
             and self.stage._curtain_cfg.get("mode") == "fullscreen"
             and self.stage._curtain_action in {"close", "close_open"}
         )
-        self.overlay_container.setVisible(not (resting_fullscreen or anim_fullscreen))
+        queue_busy = bool(self._command_queue) or self._wait_timer.isActive()
+        self.overlay_container.setVisible(not (anim_fullscreen or (resting_fullscreen and queue_busy)))
 
     def _on_effect_tick(self):
         still_running = self.stage.tick_animation(33)
@@ -743,7 +748,6 @@ class PlayerWindow(QMainWindow):
             self._effect_timer.stop()
 
     def _on_wait_finished(self):
-        self._pending_wait_ms = 0
         self._drain_command_queue()
 
     def _set_dialogue_reveal(self, revealed_count: int) -> None:
@@ -767,7 +771,6 @@ class PlayerWindow(QMainWindow):
         if self._wait_timer.isActive() or self._command_queue:
             self.set_mode(None)
             self._wait_timer.stop()
-            self._pending_wait_ms = 0
             self._flush_command_queue(reveal_immediately=False)
             if self.engine.phase == "waiting_advance":
                 clusters = grapheme_ends(self.current_text)
@@ -890,29 +893,13 @@ class PlayerWindow(QMainWindow):
     def refresh(self, reveal_immediately: bool = False):
         if self.engine is None:
             return
-        prev_effects = {
-            key: deepcopy(self.stage.presentation[key])
-            for key in ("curtain", "camera", "particle", "filter")
-            if key in self.stage.presentation
-        }
-        next_pres = deepcopy(self.engine.presentation)
-        for key in ("curtain", "camera", "particle", "filter"):
-            if key in prev_effects:
-                next_pres[key] = prev_effects[key]
-            else:
-                next_pres.pop(key, None)
-        self.stage.presentation = next_pres
-
         self.timer.stop()
         self.mode_timer.stop()
         self._wait_timer.stop()
-        self._pending_wait_ms = 0
         self._command_queue.extend(self.engine.take_commands())
         self._pending_reveal_immediately = bool(reveal_immediately)
         self._prepare_stage_for_engine()
-        if reveal_immediately and (
-            self.mode == "skip" or not any(c["type"] == "wait" for c in self._command_queue)
-        ):
+        if self.mode == "skip":
             self._flush_command_queue(reveal_immediately=True)
         else:
             self._drain_command_queue()
@@ -968,6 +955,15 @@ class PlayerWindow(QMainWindow):
             self.credits.setSource(self.asset_url(command["asset_id"]))
             self.pages.setCurrentWidget(self.video)
             self.credits.play()
+        elif kind == "set_background":
+            self.stage.presentation["background_asset_id"] = command["asset_id"]
+        elif kind == "show_sprite":
+            self.stage.presentation.setdefault("sprites", {})[command["slot"]] = {
+                "asset_id": command["asset_id"],
+                "placement": deepcopy(command.get("placement")),
+            }
+        elif kind == "hide_sprite":
+            self.stage.presentation.get("sprites", {}).pop(command["slot"], None)
         elif kind == "curtain":
             action = command.get("action", "close")
             if action == "close":
@@ -987,7 +983,10 @@ class PlayerWindow(QMainWindow):
                 and self.mode != "skip"
                 and (
                     action == "close_open"
-                    or any(c["type"] in {"curtain", "wait"} for c in self._command_queue)
+                    or any(
+                        c["type"] in {"curtain", "wait", "set_background", "show_sprite", "hide_sprite"}
+                        for c in self._command_queue
+                    )
                     or (
                         not self._command_queue
                         and self.engine is not None
@@ -1019,7 +1018,7 @@ class PlayerWindow(QMainWindow):
                 not instant
                 and dur > 0
                 and self.mode != "skip"
-                and any(c["type"] in {"camera", "reset_camera"} for c in self._command_queue)
+                and any(c["type"] in {"camera", "reset_camera", "wait"} for c in self._command_queue)
             ):
                 return dur
         elif kind == "reset_camera":
@@ -1039,7 +1038,7 @@ class PlayerWindow(QMainWindow):
                 not instant
                 and dur > 0
                 and self.mode != "skip"
-                and any(c["type"] in {"camera", "reset_camera"} for c in self._command_queue)
+                and any(c["type"] in {"camera", "reset_camera", "wait"} for c in self._command_queue)
             ):
                 return dur
         elif kind == "particle":
@@ -1067,7 +1066,6 @@ class PlayerWindow(QMainWindow):
             cmd = self._command_queue.popleft()
             delay_ms = self._execute_command(cmd, instant=False)
             if delay_ms > 0:
-                self._pending_wait_ms = delay_ms
                 self.stage.update()
                 self._sync_overlay_visibility()
                 self._wait_timer.start(delay_ms)
@@ -1078,7 +1076,12 @@ class PlayerWindow(QMainWindow):
         if self.engine is None:
             return
         self._wait_timer.stop()
-        self._pending_wait_ms = 0
+        self.stage._curtain_cfg = None
+        self.stage._curtain_duration_ms = 0
+        self.stage._cam_from = None
+        self.stage._cam_to = None
+        self.stage._cam_duration_ms = 0
+        self.stage._cam_shake = 0
         while self._command_queue:
             cmd = self._command_queue.popleft()
             self._execute_command(cmd, instant=True)
@@ -1096,7 +1099,9 @@ class PlayerWindow(QMainWindow):
         for button in self.mode_buttons.values():
             button.setEnabled(phase == "waiting_advance")
         self.advance_button.setEnabled(phase == "waiting_advance")
-        self.save_button.setEnabled(phase in {"waiting_advance", "waiting_choice", "stalled"})
+        self.save_button.setEnabled(
+            self.allow_manual_save and phase in {"waiting_advance", "waiting_choice", "stalled"}
+        )
         if phase == "waiting_advance":
             item = self.engine.nodes[self.engine.node_id]["items"][self.engine.item_index]
             self.stage.active_character_id = (
@@ -1197,6 +1202,9 @@ class PlayerWindow(QMainWindow):
         return f"{label} · {node_name} · {saved_at}"
 
     def show_save_menu(self):
+        if not self.allow_manual_save:
+            self.statusBar().showMessage("调试试玩模式已禁用手动存档", 3000)
+            return
         self.set_mode(None)
         menu = QMenu(self)
         for info in list_save_slots(self.game):
@@ -1225,6 +1233,9 @@ class PlayerWindow(QMainWindow):
         self.show_load_menu()
 
     def save_slot(self, slot: SaveSlot):
+        if not self.allow_manual_save:
+            self.statusBar().showMessage("调试试玩模式已禁用手动存档", 3000)
+            return
         try:
             save_game(self.engine, self.game, slot)
         except (OSError, ValueError, KeyError) as error:

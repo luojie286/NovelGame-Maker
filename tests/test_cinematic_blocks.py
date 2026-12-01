@@ -6,14 +6,16 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QModelIndex, QPointF, QRect, Qt
+from PySide6.QtCore import QModelIndex, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem
 
 from galgame_maker.effects import (
     CURTAIN_MODES,
     FILTER_PRESETS,
     PARTICLE_PRESETS,
+    apply_curtain_state,
     default_performance_fields,
     normalize_particle,
 )
@@ -208,7 +210,7 @@ class CinematicPerformanceTests(unittest.TestCase):
             cmds = engine.take_commands()
             self.assertEqual(
                 [c["type"] for c in cmds],
-                ["curtain", "camera", "particle", "filter", "wait"],
+                ["set_background", "show_sprite", "show_sprite", "curtain", "camera", "particle", "filter", "wait"],
             )
             self.assertEqual(engine.presentation["curtain"]["mode"], "letterbox_tb")
             self.assertEqual(engine.presentation["camera"]["zoom_pct"], 125)
@@ -333,6 +335,7 @@ class CinematicPerformanceTests(unittest.TestCase):
             game = compile_game(project, root)
             player = PlayerWindow(game, root, auto_start=True, autosave=False)
             player.resize(640, 360)
+            player.show()
             try:
                 self.assertEqual(player.stage.active_character_id, char_a_id)
                 self.assertTrue(player._wait_timer.isActive())
@@ -658,6 +661,251 @@ class PR6ReviewRegressionTests(unittest.TestCase):
             mapped = stage.widget_to_stage(QPointF(960.0 + 480.0, 540.0))
             self.assertAlmostEqual(mapped.x(), 960.0 + 240.0, delta=1.0)
             self.assertAlmostEqual(mapped.y(), 540.0, delta=1.0)
+        finally:
+            stage.close()
+
+    def test_curtain_close_holds_old_background_until_swap_and_camera_precedes_wait(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "curtain_bg_swap"
+            project = create_project(root, "黑屏切景")
+            src_dir = Path(folder) / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            bg1_file = src_dir / "bg1.png"
+            bg2_file = src_dir / "bg2.png"
+            _make_png(bg1_file, "#223344")
+            _make_png(bg2_file, "#556677")
+            bg1 = import_asset(root, project, bg1_file, "image", "背景一")
+            bg2 = import_asset(root, project, bg2_file, "image", "背景二")
+
+            n1 = new_id()
+            project["start_node_id"] = n1
+            project["nodes"] = [
+                {
+                    "id": n1,
+                    "name": "转场节点",
+                    "items": [
+                        {"id": new_id(), "type": "set_background", "asset_id": bg1["id"]},
+                        {"id": new_id(), "type": "narration", "text": "旧场景。"},
+                        {
+                            "id": new_id(),
+                            "type": "curtain",
+                            "action": "close",
+                            "mode": "fullscreen",
+                            "duration_ms": 300,
+                            "color": "#000000",
+                        },
+                        {"id": new_id(), "type": "set_background", "asset_id": bg2["id"]},
+                        {
+                            "id": new_id(),
+                            "type": "curtain",
+                            "action": "open",
+                            "mode": "fullscreen",
+                            "duration_ms": 300,
+                            "color": "#000000",
+                        },
+                        {
+                            "id": new_id(),
+                            "type": "camera",
+                            "zoom_pct": 130,
+                            "offset_x": 0,
+                            "offset_y": 0,
+                            "rotation_deg": 0,
+                            "shake_intensity": 0,
+                            "vignette_pct": 0,
+                            "duration_ms": 300,
+                        },
+                        {"id": new_id(), "type": "wait", "duration_ms": 200},
+                        {"id": new_id(), "type": "narration", "text": "新场景。"},
+                    ],
+                    "choices": [],
+                    "ending": {"credits_video_asset_id": None},
+                }
+            ]
+            game = compile_game(project, root)
+            player = PlayerWindow(game, root, auto_start=True, autosave=False)
+            player.resize(640, 360)
+            player.show()
+            try:
+                self.assertEqual(player.stage.presentation.get("background_asset_id"), bg1["id"])
+                # Reveal line 1, then advance past curtain(close)->set_background(bg2)->curtain(open)->camera->wait
+                player.advance()
+                player.advance()
+                # During close animation, old background stays on stage and overlay is hidden
+                self.assertTrue(player._wait_timer.isActive())
+                self.assertEqual(player.stage.presentation.get("background_asset_id"), bg1["id"])
+                self.assertFalse(player.overlay_container.isVisible())
+
+                # After close finishes, set_background(bg2) + curtain(open) execute before camera & wait
+                player._wait_timer.stop()
+                player._on_wait_finished()
+                self.assertTrue(player._wait_timer.isActive())
+                self.assertEqual(player.stage.presentation.get("background_asset_id"), bg2["id"])
+                self.assertTrue(player.overlay_container.isVisible())
+                self.assertEqual([c["type"] for c in player._command_queue], ["camera", "wait"])
+
+                # Curtain(open) completes -> camera starts and blocks before wait
+                player._wait_timer.stop()
+                player._on_wait_finished()
+                self.assertTrue(player._wait_timer.isActive())
+                self.assertEqual([c["type"] for c in player._command_queue], ["wait"])
+
+                # Camera completes -> wait runs
+                player._wait_timer.stop()
+                player._on_wait_finished()
+                self.assertTrue(player._wait_timer.isActive())
+                self.assertEqual(list(player._command_queue), [])
+
+                # Wait completes -> new narration revealed
+                player._wait_timer.stop()
+                player._on_wait_finished()
+                self.assertFalse(player._wait_timer.isActive())
+                self.assertEqual(player.current_text, "新场景。")
+            finally:
+                player.close()
+                player.deleteLater()
+                self.app.processEvents()
+
+    def test_resting_fullscreen_curtain_keeps_choices_visible_and_auto_preserves_transitions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "curtain_choice"
+            project = create_project(root, "黑幕选项")
+            n1, n2 = new_id(), new_id()
+            c1 = new_id()
+            project["start_node_id"] = n1
+            project["nodes"] = [
+                {
+                    "id": n1,
+                    "name": "闭幕选择",
+                    "items": [
+                        {
+                            "id": new_id(),
+                            "type": "curtain",
+                            "action": "close",
+                            "mode": "fullscreen",
+                            "duration_ms": 250,
+                            "color": "#000000",
+                        },
+                    ],
+                    "choices": [{"id": c1, "text": "在黑幕中选择"}],
+                    "ending": None,
+                },
+                {
+                    "id": n2,
+                    "name": "结局",
+                    "items": [{"id": new_id(), "type": "narration", "text": "终"}],
+                    "choices": [],
+                    "ending": {"credits_video_asset_id": None},
+                },
+            ]
+            project["edges"] = [
+                {
+                    "id": new_id(),
+                    "from_node_id": n1,
+                    "to_node_id": n2,
+                    "condition": {"kind": "choice", "op": "eq", "choice_id": c1},
+                    "effects": [],
+                }
+            ]
+            game = compile_game(project, root)
+            player = PlayerWindow(game, root, auto_start=True, autosave=False)
+            player.resize(640, 360)
+            player.show()
+            try:
+                self.assertTrue(player._wait_timer.isActive())
+                self.assertFalse(player.overlay_container.isVisible())
+                player.advance()
+                self.assertFalse(player._wait_timer.isActive())
+                self.assertEqual(player.stage.presentation["curtain"]["mode"], "fullscreen")
+                self.assertTrue(player.overlay_container.isVisible())
+                self.assertTrue(player.choice_area.isVisible())
+                self.assertEqual(player.choice_layout.count(), 1)
+            finally:
+                player.close()
+                player.deleteLater()
+                self.app.processEvents()
+
+        # Verify auto mode keeps curtain/camera transitions animated while skip flushes them
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "auto_vs_skip"
+            project = create_project(root, "自动与快进")
+            n1 = new_id()
+            project["start_node_id"] = n1
+            project["nodes"] = [
+                {
+                    "id": n1,
+                    "name": "对比",
+                    "items": [
+                        {"id": new_id(), "type": "narration", "text": "第一句"},
+                        {
+                            "id": new_id(),
+                            "type": "curtain",
+                            "action": "close",
+                            "mode": "letterbox_tb",
+                            "duration_ms": 300,
+                            "color": "#000000",
+                        },
+                        {
+                            "id": new_id(),
+                            "type": "curtain",
+                            "action": "open",
+                            "mode": "letterbox_tb",
+                            "duration_ms": 300,
+                            "color": "#000000",
+                        },
+                        {"id": new_id(), "type": "narration", "text": "第二句"},
+                    ],
+                    "choices": [],
+                    "ending": {"credits_video_asset_id": None},
+                }
+            ]
+            game = compile_game(project, root)
+            player = PlayerWindow(game, root, auto_start=True, autosave=False)
+            try:
+                player.set_mode("auto")
+                player.advance_page()
+                self.assertTrue(player._wait_timer.isActive())
+                player._wait_timer.stop()
+                player._flush_command_queue(reveal_immediately=False)
+
+                player.start_new_game()
+                player.set_mode("skip")
+                player.advance_page()
+                self.assertFalse(player._wait_timer.isActive())
+                self.assertEqual(player.text.text(), "第二句")
+            finally:
+                player.close()
+                player.deleteLater()
+                self.app.processEvents()
+
+    def test_curtain_open_inherits_with_default_mode_and_dialogue_dblclick_under_zoom(self):
+        resting, resolved = apply_curtain_state(
+            {"action": "close", "mode": "letterbox_tb", "color": "#112233", "duration_ms": 200},
+            {"action": "open", "mode": "fullscreen", "color": "#000000", "duration_ms": 200},
+        )
+        self.assertIsNone(resting)
+        self.assertEqual(resolved["mode"], "letterbox_tb")
+        self.assertEqual(resolved["color"], "#112233")
+
+        stage = LiveStagePreview(interactive=True)
+        try:
+            stage.resize(1920, 1080)
+            stage.camera = {
+                "zoom_pct": 250,
+                "offset_x": 0,
+                "offset_y": 200,
+                "rotation_deg": 0,
+                "shake_intensity": 0,
+                "vignette_pct": 0,
+            }
+            hits: list[bool] = []
+            stage.dialogue_activated.connect(lambda: hits.append(True))
+            QTest.mouseDClick(
+                stage,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                QPoint(160, 1000),
+            )
+            self.assertEqual(hits, [True])
         finally:
             stage.close()
 

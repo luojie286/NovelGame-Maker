@@ -710,6 +710,7 @@ class ItemPropertyInspector(QFrame):
                 self._variables = list(variables)
             if root is not None:
                 self._root = root
+            self.last_change_key = None
             self.replay_btn.setEnabled(item is not None)
             if item is None:
                 self.title_label.setText("检查器")
