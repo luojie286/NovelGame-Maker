@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMessageBox, QPushButton, QSlider, QSplitter, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -322,6 +322,31 @@ def asset_references(project: dict, asset_id: str) -> list[str]:
     return references
 
 
+def asset_reference_counts(project: dict) -> dict[str, int]:
+    """Count total project references per asset ID in a single pass."""
+    counts: dict[str, int] = {}
+
+    def _bump(asset_id: str | None) -> None:
+        if asset_id:
+            counts[asset_id] = counts.get(asset_id, 0) + 1
+
+    for character in project.get("characters", []):
+        _bump(character.get("reference_art_id"))
+    for document in project.get("documents", []):
+        _bump(document.get("source_asset_id"))
+    for node in project.get("nodes", []):
+        for item in node.get("items", []):
+            if item.get("voice_asset_id"):
+                _bump(item.get("voice_asset_id"))
+            elif item.get("asset_id"):
+                _bump(item.get("asset_id"))
+        _bump((node.get("ending") or {}).get("credits_video_asset_id"))
+    for style in project.get("theme", {}).values():
+        if isinstance(style, dict):
+            _bump(style.get("image_asset_id"))
+    return counts
+
+
 class AssetPanel(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -329,6 +354,7 @@ class AssetPanel(QWidget):
         self._thumb_cache: dict[tuple[str, str], QIcon] = {}
         self._badge_cache: dict[str, QIcon] = {}
         self._active_folder_tag: str | None = None
+        self._unused_folder_active: bool = False
         self._seeking = False
 
         self.player = QMediaPlayer(self)
@@ -348,6 +374,9 @@ class AssetPanel(QWidget):
         self.query.setPlaceholderText("搜索名称、标签或立绘变体...")
         self.query.textChanged.connect(self.refresh)
         controls.addWidget(self.query, 1)
+        self.unused_only_check = QCheckBox("仅未使用")
+        self.unused_only_check.toggled.connect(lambda _checked: self.refresh(rebuild_tree=False))
+        controls.addWidget(self.unused_only_check)
         for caption, action in (
             ("批量导入", self.import_file),
             ("新建分类", self.add_folder),
@@ -507,6 +536,16 @@ class AssetPanel(QWidget):
         root_all.setData(0, Qt.ItemDataRole.UserRole, ("全部", None))
         self.folder_tree.addTopLevelItem(root_all)
 
+        ref_counts = asset_reference_counts(self.window.project) if self.window.project else {}
+        unused_count = (
+            sum(1 for a in assets if ref_counts.get(a["id"], 0) == 0)
+            if self.window.project
+            else 0
+        )
+        unused_node = QTreeWidgetItem([f"🧹 未使用素材 ({unused_count})"])
+        unused_node.setData(0, Qt.ItemDataRole.UserRole, ("__unused__", None))
+        self.folder_tree.addTopLevelItem(unused_node)
+
         for kind in KIND_LABELS:
             kind_assets = [a for a in assets if a["kind"] == kind]
             kind_node = QTreeWidgetItem([f"📂 {KIND_LABELS[kind]} ({len(kind_assets)})"])
@@ -555,14 +594,16 @@ class AssetPanel(QWidget):
         if current is None:
             return
         kind_filter, tag_filter = current.data(0, Qt.ItemDataRole.UserRole)
+        self._unused_folder_active = kind_filter == "__unused__"
         self._active_folder_tag = tag_filter
         self.kind.blockSignals(True)
-        self.kind.setCurrentText(kind_filter)
+        self.kind.setCurrentText("全部" if self._unused_folder_active else kind_filter)
         self.kind.blockSignals(False)
         self.refresh(rebuild_tree=False)
 
     def _on_kind_combo_changed(self, text: str):
         self._active_folder_tag = None
+        self._unused_folder_active = False
         self.refresh(rebuild_tree=False)
 
     def add_folder(self):
@@ -572,7 +613,7 @@ class AssetPanel(QWidget):
         default_kind = "image"
         if current is not None:
             k, _ = current.data(0, Qt.ItemDataRole.UserRole)
-            if k != "全部":
+            if k not in {"全部", "__unused__"}:
                 default_kind = k
         kinds = list(KIND_LABELS)
         kind_labels = [f"{KIND_LABELS[k]} ({k})" for k in kinds]
@@ -603,8 +644,20 @@ class AssetPanel(QWidget):
 
     def select_asset(self, asset_id: str, kind: str):
         self._active_folder_tag = None
+        self._unused_folder_active = False
+        self.unused_only_check.blockSignals(True)
+        self.unused_only_check.setChecked(False)
+        self.unused_only_check.blockSignals(False)
+        if self.folder_tree.topLevelItemCount() > 0:
+            self.folder_tree.blockSignals(True)
+            self.folder_tree.setCurrentItem(self.folder_tree.topLevelItem(0))
+            self.folder_tree.blockSignals(False)
+        self.kind.blockSignals(True)
         self.kind.setCurrentText(kind)
+        self.kind.blockSignals(False)
+        self.query.blockSignals(True)
         self.query.clear()
+        self.query.blockSignals(False)
         self.refresh()
         for index in range(self.list.count()):
             row = self.list.item(index)
@@ -622,8 +675,13 @@ class AssetPanel(QWidget):
         needle = self.query.text().casefold().strip()
         kind_filter = self.kind.currentText()
         if self.window.project:
+            unused_only = self._unused_folder_active or self.unused_only_check.isChecked()
+            ref_counts = asset_reference_counts(self.window.project)
             for asset in self.window.project["assets"]:
                 if kind_filter != "全部" and asset["kind"] != kind_filter:
+                    continue
+                ref_count = ref_counts.get(asset["id"], 0)
+                if unused_only and ref_count:
                     continue
                 tags = asset.get("tags", [])
                 detail = variant_description(asset, self.window.project)
@@ -641,7 +699,8 @@ class AssetPanel(QWidget):
                 tag_suffix = f"\n[{'/'.join(tags)}]" if tags else ""
                 row = QListWidgetItem(self._asset_icon(asset), f"{asset['name']}{tag_suffix}")
                 row.setData(Qt.ItemDataRole.UserRole, asset["id"])
-                row.setToolTip(" · ".join(filter(None, (asset["name"], KIND_LABELS[asset["kind"]], detail))))
+                ref_info = f"引用 {ref_count} 处" if ref_count else "未使用（导出时自动裁剪）"
+                row.setToolTip(" · ".join(filter(None, (asset["name"], KIND_LABELS[asset["kind"]], detail, ref_info))))
                 self.list.addItem(row)
                 if asset["id"] == selected_id:
                     self.list.setCurrentItem(row)

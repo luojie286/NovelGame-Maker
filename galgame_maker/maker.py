@@ -14,10 +14,10 @@ from PySide6.QtCore import QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
-    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter,
+    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
     QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -55,6 +55,7 @@ from .project import (
     MUSIC_KINDS,
     create_project,
     load_project,
+    new_id,
     normalized_project_settings,
     resolve_asset_path,
     save_project,
@@ -484,8 +485,11 @@ class MakerWindow(QMainWindow):
 
     def _on_tab_changed(self, current_index: int) -> None:
         self._sync_nav_pills(current_index)
-        if hasattr(self, "publish_panel") and self.tabs.widget(current_index) is self.publish_panel:
+        widget = self.tabs.widget(current_index)
+        if hasattr(self, "publish_panel") and widget is self.publish_panel:
             self.publish_panel.refresh()
+        elif hasattr(self, "asset_panel") and widget is self.asset_panel:
+            self.asset_panel.refresh()
 
     def _save_studio_config(self) -> None:
         if self._persist_config:
@@ -569,6 +573,11 @@ class MakerWindow(QMainWindow):
         replace_action.triggered.connect(self.open_search_replace_dialog)
         edit_menu.addAction(replace_action)
 
+        dup_action = QAction("复制选中剧本块", self)
+        dup_action.setShortcut(QKeySequence("Ctrl+D"))
+        dup_action.triggered.connect(self._on_duplicate_shortcut)
+        edit_menu.addAction(dup_action)
+
     def _make_story_tab(self):
         container = QWidget()
         outer = QVBoxLayout(container)
@@ -582,6 +591,7 @@ class MakerWindow(QMainWindow):
         col1 = QFrame()
         col1.setProperty("studioCard", True)
         col1.setMinimumWidth(180)
+        self.outline_col = col1
         col1_layout = QVBoxLayout(col1)
         col1_layout.setContentsMargins(8, 8, 8, 8)
         col1_layout.setSpacing(6)
@@ -641,6 +651,22 @@ class MakerWindow(QMainWindow):
         self.active_node_badge.setProperty("sectionTitle", True)
         script_toolbar.addWidget(self.active_node_badge, 1)
 
+        self.toggle_outline_btn = QPushButton("◧ 大纲")
+        self.toggle_outline_btn.setCheckable(True)
+        self.toggle_outline_btn.setChecked(True)
+        self.toggle_outline_btn.setProperty("pill", True)
+        self.toggle_outline_btn.setToolTip("折叠/展开左侧节点大纲栏")
+        self.toggle_outline_btn.toggled.connect(self.outline_col.setVisible)
+        script_toolbar.addWidget(self.toggle_outline_btn)
+
+        self.toggle_inspector_btn = QPushButton("◨ 检查器")
+        self.toggle_inspector_btn.setCheckable(True)
+        self.toggle_inspector_btn.setChecked(True)
+        self.toggle_inspector_btn.setProperty("pill", True)
+        self.toggle_inspector_btn.setToolTip("折叠/展开右侧属性与连接栏")
+        self.toggle_inspector_btn.toggled.connect(lambda checked: self.inspector_col.setVisible(checked))
+        script_toolbar.addWidget(self.toggle_inspector_btn)
+
         self.undo_btn = QPushButton("撤销")
         self.undo_btn.setProperty("pill", True)
         self.undo_btn.setToolTip("撤销上一步编辑 (Ctrl+Z)")
@@ -674,6 +700,7 @@ class MakerWindow(QMainWindow):
         for label, handler in (
             ("添加", self.add_item),
             ("编辑", self.edit_item),
+            ("复制", self.duplicate_item),
             ("上移", lambda: self.move_item(-1)),
             ("下移", lambda: self.move_item(1)),
             ("删除", self.delete_item),
@@ -692,6 +719,8 @@ class MakerWindow(QMainWindow):
         self.items_list.currentRowChanged.connect(self._on_item_row_changed)
         self.items_list.tab_palette_requested.connect(self.open_quick_insert_palette)
         self.items_list.delete_requested.connect(self.delete_item)
+        self.items_list.duplicate_requested.connect(self.duplicate_item)
+        self.items_list.order_changed.connect(self._on_items_reordered)
         self.items_list.itemDoubleClicked.connect(self._on_block_double_clicked)
         col2_layout.addWidget(self.items_list, 1)
 
@@ -782,6 +811,7 @@ class MakerWindow(QMainWindow):
         # Column 4: Context-Sensitive Property Inspector + Node Choices/Variables/Edges
         col4_split = QSplitter(Qt.Orientation.Vertical)
         col4_split.setMinimumWidth(280)
+        self.inspector_col = col4_split
 
         self.item_inspector = ItemPropertyInspector(self)
         self.item_inspector.item_modified.connect(self._on_inspector_item_modified)
@@ -3023,6 +3053,46 @@ class MakerWindow(QMainWindow):
             return
         self.mark_dirty()
         self.on_node_selected(None, None)
+
+    def _on_items_reordered(self, ordered_ids: list[str]) -> None:
+        node = self.current_node()
+        if node is None:
+            return
+        items = node.get("items", [])
+        if len(ordered_ids) != len(items) or set(ordered_ids) != {it["id"] for it in items}:
+            self.on_node_selected(None, None)
+            return
+        if [it["id"] for it in items] == ordered_ids:
+            return
+        by_id = {it["id"]: it for it in items}
+        node["items"] = [by_id[iid] for iid in ordered_ids]
+        self.mark_dirty()
+        self.items_list.viewport().update()
+        self.update_live_preview()
+
+    def _on_duplicate_shortcut(self) -> None:
+        if getattr(self, "tabs", None) is not None and self.tabs.currentWidget() is not self.story_tab:
+            return
+        focus = QApplication.focusWidget()
+        if focus is not None and (
+            isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
+            or (isinstance(focus, QComboBox) and focus.isEditable())
+            or (hasattr(self, "story_tab") and not (focus is self.story_tab or self.story_tab.isAncestorOf(focus)))
+        ):
+            return
+        self.duplicate_item()
+
+    def duplicate_item(self) -> None:
+        node = self.current_node()
+        row = self.items_list.currentRow()
+        if node is None or not 0 <= row < len(node.get("items", [])):
+            return
+        cloned = deepcopy(node["items"][row])
+        cloned["id"] = new_id()
+        node["items"].insert(row + 1, cloned)
+        self.mark_dirty()
+        self.on_node_selected(None, None, item_row=row + 1)
+        self.draw_graph()
 
     def move_item(self, offset: int):
         node = self.current_node()

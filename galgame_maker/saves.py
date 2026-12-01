@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .engine import StoryEngine
-from .project import _atomic_json, _unique_object
+from .project import _atomic_json, _unique_object, local_appdata_root, validate_game_id
 
 
 class SaveError(ValueError):
@@ -22,8 +22,9 @@ SaveSlot = int | Literal["auto"]
 def save_path(game: dict[str, Any], slot: SaveSlot, local_appdata: Path | str | None = None) -> Path:
     if slot != AUTO_SLOT and (type(slot) is not int or slot not in {1, 2, 3}):
         raise ValueError("save slot must be 1, 2, 3, or auto")
-    root = Path(local_appdata) if local_appdata is not None else Path(os.environ["LOCALAPPDATA"])
-    return root / "GalGameMaker" / "Saves" / game["game_id"] / f"{slot}.json"
+    game_id = validate_game_id(game["game_id"])
+    root = local_appdata_root(local_appdata)
+    return root / "GalGameMaker" / "Saves" / game_id / f"{slot}.json"
 
 
 def save_game(
