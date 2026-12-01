@@ -24,6 +24,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .effects import (
+    apply_curtain_state,
+    format_performance_summary,
+    normalize_filter,
+    normalize_particle,
+    resting_camera_state,
+)
+
 
 @dataclass(frozen=True)
 class StateSource:
@@ -58,6 +66,12 @@ class ResolvedStageState:
     choices: list[str] = field(default_factory=list)
     variables: dict[str, int | bool] = field(default_factory=dict)
     sources: list[StateSource] = field(default_factory=list)
+    active_character_id: str | None = None
+    curtain: dict[str, Any] | None = None
+    camera: dict[str, Any] | None = None
+    particle: dict[str, Any] | None = None
+    screen_filter: dict[str, Any] | None = None
+    last_item: dict[str, Any] | None = None
     path_is_representative: bool = False
     path_is_disconnected: bool = False
     path_warnings: list[str] = field(default_factory=list)
@@ -224,6 +238,12 @@ def resolve_stage_state(
     bgm: dict[str, Any] | None = None
     speaker = ""
     dialogue_text = ""
+    active_character_id: str | None = None
+    curtain: dict[str, Any] | None = None
+    camera: dict[str, Any] | None = None
+    particle: dict[str, Any] | None = None
+    screen_filter: dict[str, Any] | None = None
+    last_item: dict[str, Any] | None = None
     source_map: dict[str, StateSource] = {}
 
     def _asset_name(aid: str | None) -> str:
@@ -239,8 +259,11 @@ def resolve_stage_state(
         if is_target:
             speaker = ""
             dialogue_text = ""
+            active_character_id = None
 
         for op_idx, item in enumerate(slice_items, start=1):
+            if is_target:
+                last_item = item
             kind = item.get("type")
             if kind == "set_background":
                 aid = item.get("asset_id")
@@ -300,10 +323,78 @@ def resolve_stage_state(
             elif kind == "stop_bgm":
                 bgm = None
                 source_map.pop("bgm", None)
+            elif kind == "curtain":
+                next_curtain, _cmd = apply_curtain_state(curtain, item)
+                curtain = next_curtain
+                if curtain is not None:
+                    source_map["curtain"] = StateSource(
+                        slot_key="curtain",
+                        label="幕布效果",
+                        value_summary=format_performance_summary(item),
+                        node_id=cur_id,
+                        node_name=cur_node["name"],
+                        item_index=op_idx,
+                        item_id=item["id"],
+                    )
+                else:
+                    source_map.pop("curtain", None)
+            elif kind == "camera":
+                resting = resting_camera_state(item)
+                if resting is None:
+                    camera = None
+                    source_map.pop("camera", None)
+                else:
+                    camera = resting
+                    source_map["camera"] = StateSource(
+                        slot_key="camera",
+                        label="镜头运镜",
+                        value_summary=format_performance_summary(item),
+                        node_id=cur_id,
+                        node_name=cur_node["name"],
+                        item_index=op_idx,
+                        item_id=item["id"],
+                    )
+            elif kind == "reset_camera":
+                camera = None
+                source_map.pop("camera", None)
+            elif kind == "particle":
+                state = normalize_particle(item)
+                if state["preset"] == "none":
+                    particle = None
+                    source_map.pop("particle", None)
+                else:
+                    particle = state
+                    source_map["particle"] = StateSource(
+                        slot_key="particle",
+                        label="粒子特效",
+                        value_summary=format_performance_summary(item),
+                        node_id=cur_id,
+                        node_name=cur_node["name"],
+                        item_index=op_idx,
+                        item_id=item["id"],
+                    )
+            elif kind == "filter":
+                state = normalize_filter(item)
+                if state["preset"] == "none":
+                    screen_filter = None
+                    source_map.pop("filter", None)
+                else:
+                    screen_filter = state
+                    source_map["filter"] = StateSource(
+                        slot_key="filter",
+                        label="画面滤镜",
+                        value_summary=format_performance_summary(item),
+                        node_id=cur_id,
+                        node_name=cur_node["name"],
+                        item_index=op_idx,
+                        item_id=item["id"],
+                    )
             elif kind == "dialogue" and is_target:
-                speaker = chars_by_id.get(item.get("character_id"), {}).get("name", "")
+                active_character_id = item.get("character_id")
+                speaker = chars_by_id.get(active_character_id, {}).get("name", "")
                 dialogue_text = item.get("text", "")
             elif kind == "narration" and is_target:
+                active_character_id = None
                 speaker = ""
                 dialogue_text = item.get("text", "")
 
@@ -380,6 +471,9 @@ def resolve_stage_state(
     ordered_keys.extend(sorted(k for k in source_map if k.startswith("sprite:")))
     if "bgm" in source_map:
         ordered_keys.append("bgm")
+    for eff_key in ("curtain", "camera", "particle", "filter"):
+        if eff_key in source_map:
+            ordered_keys.append(eff_key)
     ordered_keys.extend(sorted(k for k in source_map if k.startswith("var:")))
     sources = [source_map[k] for k in ordered_keys]
 
@@ -400,6 +494,12 @@ def resolve_stage_state(
         choices=choices,
         variables=variables_state,
         sources=sources,
+        active_character_id=active_character_id,
+        curtain=curtain,
+        camera=camera,
+        particle=particle,
+        screen_filter=screen_filter,
+        last_item=last_item,
         path_is_representative=path_is_representative,
         path_is_disconnected=path_is_disconnected,
         path_warnings=path_warnings,
@@ -702,6 +802,22 @@ class StageDebuggerPanel(QWidget):
                 f"在场立绘：{len(state.sprites)} 个",
                 f"背景音乐：{bgm_name}",
             ]
+            if state.curtain:
+                overview_lines.append(
+                    f"幕布：{format_performance_summary({'type': 'curtain', **state.curtain})}"
+                )
+            if state.camera:
+                overview_lines.append(
+                    f"镜头：{format_performance_summary({'type': 'camera', **state.camera})}"
+                )
+            if state.particle:
+                overview_lines.append(
+                    f"粒子：{format_performance_summary({'type': 'particle', **state.particle})}"
+                )
+            if state.screen_filter:
+                overview_lines.append(
+                    f"滤镜：{format_performance_summary({'type': 'filter', **state.screen_filter})}"
+                )
             if state.path_is_disconnected:
                 overview_lines.append("路径性质：未连通节点（回溯路径）")
             elif state.path_is_representative:
@@ -757,6 +873,22 @@ class StageDebuggerPanel(QWidget):
                 )
             else:
                 self.stage_state_list.addItem("BGM：无")
+            if state.curtain:
+                self.stage_state_list.addItem(
+                    f"幕布：{format_performance_summary({'type': 'curtain', **state.curtain})}"
+                )
+            if state.camera:
+                self.stage_state_list.addItem(
+                    f"镜头：{format_performance_summary({'type': 'camera', **state.camera})}"
+                )
+            if state.particle:
+                self.stage_state_list.addItem(
+                    f"粒子：{format_performance_summary({'type': 'particle', **state.particle})}"
+                )
+            if state.screen_filter:
+                self.stage_state_list.addItem(
+                    f"滤镜：{format_performance_summary({'type': 'filter', **state.screen_filter})}"
+                )
             if state.speaker or state.dialogue_text:
                 preview = state.dialogue_text.replace("\n", " ")[:36]
                 spk = f"{state.speaker}：" if state.speaker else ""

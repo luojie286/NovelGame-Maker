@@ -24,6 +24,11 @@ from PySide6.QtWidgets import (
 from .branch_check import BranchCheckCache, NodeCheckState, referenced_variable_ids
 from .condition_parser import format_condition, parse_condition
 from .editing import ProjectEditor
+from .effects import (
+    PERFORMANCE_ITEM_TYPES,
+    default_performance_fields,
+    format_performance_summary,
+)
 from .export import export_game
 from .maker_assets import AssetPanel, AssetPickerDialog
 from .maker_blocks import (
@@ -68,9 +73,15 @@ ITEM_TYPE_LABELS = {
     "set_background": "设置背景",
     "show_sprite": "显示立绘",
     "hide_sprite": "隐藏立绘",
+    "curtain": "幕布转场",
+    "camera": "镜头运镜",
+    "reset_camera": "复位摄像机",
+    "particle": "粒子特效",
+    "filter": "画面滤镜",
     "play_bgm": "播放背景音乐",
     "stop_bgm": "停止背景音乐",
     "play_sfx": "播放音效",
+    "wait": "等待",
 }
 
 
@@ -255,6 +266,10 @@ class ProjectSettingsDialog(QDialog):
         self.autosave_interval_spin.setValue(int(settings["autosave_interval_sec"]))
         form.addRow("自动保存间隔", self.autosave_interval_spin)
 
+        self.highlight_speaker_check = QCheckBox("发言角色立绘自动高亮（非发言角色柔和压暗）")
+        self.highlight_speaker_check.setChecked(bool(settings.get("highlight_speaker", True)))
+        form.addRow("演出高亮", self.highlight_speaker_check)
+
         layout.addLayout(form)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -298,6 +313,7 @@ class ProjectSettingsDialog(QDialog):
             "background_color": self.bg_color_input.text().strip().upper(),
             "autosave_enabled": self.autosave_check.isChecked(),
             "autosave_interval_sec": int(self.autosave_interval_spin.value()),
+            "highlight_speaker": self.highlight_speaker_check.isChecked(),
         }
 
 
@@ -1585,6 +1601,9 @@ class MakerWindow(QMainWindow):
         elif aid:
             meta["asset_id"] = aid
             meta["asset_name"] = "缺失素材"
+        if kind in PERFORMANCE_ITEM_TYPES:
+            for key, default_val in default_performance_fields(kind).items():
+                meta[key] = item.get(key, default_val)
         return meta
 
     def _refresh_block_row(self, row: int, item: dict) -> None:
@@ -1617,6 +1636,8 @@ class MakerWindow(QMainWindow):
         if kind in {"play_bgm", "play_sfx"}:
             aid = item.get("asset_id")
             return f"{prefix} · {assets.get(aid, '缺失素材')}"
+        if kind in PERFORMANCE_ITEM_TYPES:
+            return f"{prefix} · {format_performance_summary(item)}"
         return prefix
 
     def on_node_selected(self, current, previous, *, item_row: int | None = None):
@@ -1946,6 +1967,11 @@ class MakerWindow(QMainWindow):
             dialogue_text=state.dialogue_text,
             status_hint=hint,
             choices=state.choices,
+            curtain=state.curtain,
+            camera=state.camera,
+            particle=state.particle,
+            screen_filter=state.screen_filter,
+            active_character_id=state.active_character_id,
         )
         self.embedded_preview.set_state(
             self.root,
@@ -1956,6 +1982,11 @@ class MakerWindow(QMainWindow):
             dialogue_text=state.dialogue_text,
             status_hint=hint,
             choices=state.choices,
+            curtain=deepcopy(state.curtain),
+            camera=deepcopy(state.camera),
+            particle=deepcopy(state.particle),
+            screen_filter=deepcopy(state.screen_filter),
+            active_character_id=state.active_character_id,
         )
         self.stage_debugger.update_state(
             state,
@@ -2730,6 +2761,10 @@ class MakerWindow(QMainWindow):
             item["type"] == "dialogue" and item.get("voice_asset_id")
         ):
             self.preview_selected_item_audio()
+        elif item["type"] in {"curtain", "camera", "reset_camera", "particle"}:
+            self.embedded_preview.trigger_replay_effect(item)
+            if self.live_preview_window.isVisible():
+                self.live_preview.trigger_replay_effect(item)
 
     def insert_item(self, offset: int):
         row = self.items_list.currentRow()
@@ -2744,7 +2779,8 @@ class MakerWindow(QMainWindow):
             return
         kinds = [
             "dialogue", "narration", "set_background", "show_sprite",
-            "hide_sprite", "play_bgm", "stop_bgm", "play_sfx",
+            "hide_sprite", "curtain", "camera", "reset_camera",
+            "particle", "filter", "play_bgm", "stop_bgm", "play_sfx", "wait",
         ]
         if preset_kind in kinds:
             kind = preset_kind
@@ -2822,6 +2858,8 @@ class MakerWindow(QMainWindow):
                 fields["placement"] = {
                     "x": x, "y": 1040, "scale_pct": scale, "z": z,
                 }
+        if kind in PERFORMANCE_ITEM_TYPES:
+            fields.update(default_performance_fields(kind))
         self.editor.add_item(node["id"], kind, index=index, **fields)
         self.mark_dirty()
         self.on_node_selected(None, None, item_row=index)
@@ -2920,6 +2958,9 @@ class MakerWindow(QMainWindow):
             if not accepted:
                 return
             item["slot"] = selected
+        elif kind in PERFORMANCE_ITEM_TYPES:
+            self.item_inspector.setFocus()
+            return
         else:
             return
         self.mark_dirty()
