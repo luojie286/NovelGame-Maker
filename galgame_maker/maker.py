@@ -49,6 +49,7 @@ from .runtime_data import compile_game
 from .script_composer import UndoHistory, apply_quick_script
 from .studio_config import (
     example_story_path,
+    is_bundled_example_path,
     load_studio_config,
     record_recent_project,
     save_studio_config,
@@ -862,6 +863,19 @@ class MakerWindow(QMainWindow):
         QMessageBox.information(self, "项目", "请先新建或打开项目")
         return False
 
+    def require_writable_project(self, action_label: str = "修改工程文件") -> bool:
+        if not self.require_project():
+            return False
+        if not self._is_bundled_example:
+            return True
+        QMessageBox.information(
+            self,
+            "只读示例项目",
+            f"内置示例为只读模式，不能在示例目录中执行「{action_label}」。\n"
+            "请先按 Ctrl+S 另存为可编辑副本，或通过「新建工程 -> 示例短篇模板」创建独立工程。",
+        )
+        return False
+
     def _change_project(self) -> bool:
         self.autosave_timer.stop()
         if self.dirty:
@@ -884,6 +898,8 @@ class MakerWindow(QMainWindow):
         return True
 
     def _unload_project(self):
+        if self.project is None and self.root is None:
+            return
         self.autosave_timer.stop()
         self._stop_branch_worker()
         if self.editor is not None:
@@ -1022,7 +1038,7 @@ class MakerWindow(QMainWindow):
         self.root = root
         self.project = project
         try:
-            self._is_bundled_example = root.resolve() == example_story_path().resolve()
+            self._is_bundled_example = is_bundled_example_path(root)
         except OSError:
             self._is_bundled_example = False
         self.editor = ProjectEditor(
@@ -1142,11 +1158,12 @@ class MakerWindow(QMainWindow):
             return False
         dest = Path(target_dir)
         try:
-            if dest.resolve() == example_story_path().resolve():
-                QMessageBox.warning(self, "另存失败", "不能覆盖内置示例项目目录，请选择其他文件夹。")
+            if is_bundled_example_path(dest):
+                QMessageBox.warning(self, "另存失败", "不能覆盖内置示例项目目录或其子目录，请选择其他文件夹。")
                 return False
-        except OSError:
-            pass
+        except OSError as error:
+            QMessageBox.warning(self, "另存失败", f"无法解析目标路径：{error}")
+            return False
         if dest.exists():
             if not dest.is_dir() or any(dest.iterdir()):
                 QMessageBox.warning(self, "另存失败", "目标位置已存在文件或非空文件夹，请选择空白目录。")
@@ -1170,6 +1187,12 @@ class MakerWindow(QMainWindow):
         except (OSError, ValueError) as error:
             if created_dest and dest.exists():
                 shutil.rmtree(dest, ignore_errors=True)
+            elif dest.is_dir():
+                for child in list(dest.iterdir()):
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
             QMessageBox.warning(self, "另存失败", str(error))
             return False
         self.root = dest.resolve()
@@ -1184,7 +1207,13 @@ class MakerWindow(QMainWindow):
         self.dirty = False
         self.update_title()
         self._configure_autosave()
+        self.live_preview.clear_cache()
+        self.embedded_preview.clear_cache()
+        self.asset_panel.refresh()
+        self.character_panel.refresh()
+        self.text_panel.refresh()
         self.version_panel.refresh()
+        self.update_live_preview()
         if self._persist_config:
             record_recent_project(self.studio_config, self.root, self.project["title"])
             self._save_studio_config()
@@ -2214,7 +2243,7 @@ class MakerWindow(QMainWindow):
         return dialog.selected_asset_id, True
 
     def generate_credits(self):
-        if not self.require_project():
+        if not self.require_writable_project("生成片尾视频"):
             return
         from .maker_credits import CreditsDialog
 
@@ -2577,19 +2606,27 @@ class MakerWindow(QMainWindow):
         )
         if not accepted or not name.strip() or name in {".", ".."} or Path(name).name != name:
             return
+        export_dest = Path(target) / name
+        try:
+            if is_bundled_example_path(export_dest) or is_bundled_example_path(target):
+                QMessageBox.warning(self, "导出失败", "不能导出到内置示例项目目录或其子目录，请选择其他位置。")
+                return
+        except OSError as error:
+            QMessageBox.warning(self, "导出失败", f"无法解析导出路径：{error}")
+            return
         if getattr(sys, "frozen", False):
             player = Path(sys._MEIPASS) / "player_bundle"
         else:
             player = Path(__file__).resolve().parent.parent / "dist" / "GalGamePlayer"
         try:
             export_game(
-                self.project, self.root, Path(target) / name, player,
+                self.project, self.root, export_dest, player,
                 branch_cache=self.branch_cache,
             )
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "导出失败", str(error))
             return
-        QMessageBox.information(self, "导出完成", str(Path(target) / name))
+        QMessageBox.information(self, "导出完成", str(export_dest))
 
     def closeEvent(self, event):
         if self._change_project():

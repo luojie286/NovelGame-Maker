@@ -174,7 +174,7 @@ class VersionPanel(QWidget):
         self.detail_view.setPlainText("\n".join(lines))
 
     def create_snapshot(self):
-        if not self.window.require_project():
+        if not self.window.require_writable_project("创建版本快照"):
             return
         label, accepted = QInputDialog.getText(
             self, "创建命名快照", "版本说明", text="里程碑快照"
@@ -251,7 +251,7 @@ class VersionPanel(QWidget):
         self.detail_view.setPlainText("\n".join(lines))
 
     def restore_selected(self):
-        if not self.window.require_project():
+        if not self.window.require_writable_project("恢复历史版本"):
             return
         record = self._selected_record()
         if record is None:
@@ -284,7 +284,7 @@ class VersionPanel(QWidget):
         )
 
     def delete_selected(self):
-        if not self.window.require_project():
+        if not self.window.require_writable_project("删除历史版本"):
             return
         record = self._selected_record()
         if record is None:
@@ -310,7 +310,7 @@ class VersionPanel(QWidget):
         )
 
     def cleanup_unused_assets(self):
-        if not self.window.require_project():
+        if not self.window.require_writable_project("清理未引用素材"):
             return
         report = prune_unused_assets(
             self.window.root,

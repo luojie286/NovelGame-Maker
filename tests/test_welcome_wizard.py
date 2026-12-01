@@ -632,6 +632,79 @@ class PR4ReviewRegressionTests(unittest.TestCase):
                 window.dirty = False
                 window.close()
 
+    def test_bundled_example_blocks_versions_assets_credits_and_export_writes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            example_dir = Path(__file__).resolve().parents[1] / "examples" / "short_story"
+            if not (example_dir / "project.json").is_file():
+                self.skipTest("examples/short_story not present")
+            before_bytes = (example_dir / "project.json").read_bytes()
+            before_assets = sorted(
+                p.relative_to(example_dir).as_posix()
+                for p in (example_dir / "assets").rglob("*")
+                if p.is_file()
+            )
+            had_versions = (example_dir / ".versions").exists()
+
+            with self.assertRaises(ValueError):
+                create_project_from_template("blank", example_dir / "bad_template", "禁止创建")
+
+            window = MakerWindow(config_path=base / "cfg.json")
+            try:
+                window.set_project(example_dir, load_project(example_dir))
+                self.assertTrue(window._is_bundled_example)
+                if window.asset_panel.list.count() > 0:
+                    window.asset_panel.list.setCurrentRow(0)
+
+                with (
+                    patch("galgame_maker.maker.QMessageBox.information") as info_mock,
+                    patch("galgame_maker.maker.QMessageBox.warning") as warn_mock,
+                    patch("galgame_maker.maker_versions.create_version") as cv_mock,
+                    patch("galgame_maker.maker_versions.restore_version") as rv_mock,
+                    patch("galgame_maker.maker_versions.delete_version") as dv_mock,
+                    patch("galgame_maker.maker_versions.prune_unused_assets") as pu_mock,
+                    patch("galgame_maker.maker_assets.QFileDialog.getOpenFileNames") as import_dlg,
+                    patch("galgame_maker.maker_assets.QFileDialog.getOpenFileName") as replace_dlg,
+                    patch("galgame_maker.maker_credits.CreditsDialog") as credits_dlg,
+                    patch("galgame_maker.maker.QFileDialog.getExistingDirectory", return_value=str(example_dir)),
+                    patch("galgame_maker.maker.QInputDialog.getText", return_value=("exported", True)),
+                    patch("galgame_maker.maker.export_game") as export_mock,
+                ):
+                    window.version_panel.create_snapshot()
+                    window.version_panel.restore_selected()
+                    window.version_panel.delete_selected()
+                    window.version_panel.cleanup_unused_assets()
+                    window.asset_panel.import_file()
+                    window.asset_panel.replace_file()
+                    window.generate_credits()
+                    self.assertFalse(window.save_copy_to(example_dir / "nested_copy"))
+                    window.export()
+
+                    cv_mock.assert_not_called()
+                    rv_mock.assert_not_called()
+                    dv_mock.assert_not_called()
+                    pu_mock.assert_not_called()
+                    import_dlg.assert_not_called()
+                    replace_dlg.assert_not_called()
+                    credits_dlg.assert_not_called()
+                    export_mock.assert_not_called()
+                    self.assertGreaterEqual(info_mock.call_count, 7)
+                    self.assertGreaterEqual(warn_mock.call_count, 2)
+
+                self.assertFalse((example_dir / "nested_copy").exists())
+                self.assertEqual((example_dir / "project.json").read_bytes(), before_bytes)
+                after_assets = sorted(
+                    p.relative_to(example_dir).as_posix()
+                    for p in (example_dir / "assets").rglob("*")
+                    if p.is_file()
+                )
+                self.assertEqual(after_assets, before_assets)
+                if not had_versions:
+                    self.assertFalse((example_dir / ".versions").exists())
+            finally:
+                window.dirty = False
+                window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

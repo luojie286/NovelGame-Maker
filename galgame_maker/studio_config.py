@@ -197,6 +197,13 @@ def example_story_path() -> Path:
     return Path(__file__).resolve().parent.parent / "examples" / "short_story"
 
 
+def is_bundled_example_path(path: Path | str) -> bool:
+    """Return True if *path* is the bundled example directory or located inside it."""
+    example = example_story_path().resolve()
+    target = Path(path).resolve()
+    return target == example or example in target.parents
+
+
 def _create_blank_project(
     directory: Path,
     title: str,
@@ -384,6 +391,8 @@ def create_project_from_template(
     cleaned_title = title.strip()
     if not cleaned_title:
         raise ValueError("作品标题不能为空")
+    if is_bundled_example_path(target):
+        raise ValueError("不能在内置示例项目目录内部创建新工程")
     if target.exists():
         if not target.is_dir():
             raise FileExistsError(f"target path exists and is not a directory: {target}")
