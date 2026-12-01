@@ -13,6 +13,7 @@ from typing import Any
 
 from .branch_check import BranchCheckCache, check_overlap
 from .conditions import ConditionError, validate_condition
+from .effects import PERFORMANCE_ITEM_TYPES, validate_performance_item
 from .project import MUSIC_KINDS, normalized_project_settings, validate_project
 
 
@@ -132,6 +133,11 @@ def compile_game(
                 require_asset(item.get("asset_id"), "bgm", location)
             elif kind == "play_sfx":
                 require_asset(item.get("asset_id"), "sfx", location)
+            elif kind in PERFORMANCE_ITEM_TYPES:
+                try:
+                    validate_performance_item(item, location)
+                except ValueError as error:
+                    raise CompileError(str(error)) from error
             elif kind not in {"hide_sprite", "stop_bgm"}:
                 raise CompileError(f"{location} has unsupported type {kind}")
         for edge in outgoing:
@@ -213,6 +219,16 @@ def compile_game(
             require_asset(image_id, "image", f"theme {part}", story=False)
         theme[part] = style
 
+    compiled_assets: list[dict[str, Any]] = []
+    for asset in project["assets"]:
+        if asset["id"] not in used_assets:
+            continue
+        entry = {key: asset[key] for key in ("id", "kind", "path", "sha256")}
+        variant = asset.get("sprite_variant")
+        if isinstance(variant, dict) and isinstance(variant.get("character_id"), str):
+            entry["character_id"] = variant["character_id"]
+        compiled_assets.append(entry)
+
     game = {
         "schema_version": 1,
         "game_id": project["project_id"],
@@ -221,10 +237,7 @@ def compile_game(
         "nodes": deepcopy(project["nodes"]),
         "edges": deepcopy(project["edges"]),
         "variables": deepcopy(project["variables"]),
-        "assets": [
-            {key: asset[key] for key in ("id", "kind", "path", "sha256")}
-            for asset in project["assets"] if asset["id"] in used_assets
-        ],
+        "assets": compiled_assets,
         "characters": [
             {"id": character["id"], "name": character["name"]}
             for character in project["characters"] if character["id"] in used_characters
@@ -233,12 +246,15 @@ def compile_game(
     }
     if "settings" in project:
         settings = normalized_project_settings(project)
-        game["display"] = {
+        display: dict[str, Any] = {
             "window_title": settings["window_title"],
             "canvas_width": settings["canvas_width"],
             "canvas_height": settings["canvas_height"],
             "background_color": settings["background_color"],
         }
+        if "highlight_speaker" in project["settings"]:
+            display["highlight_speaker"] = settings["highlight_speaker"]
+        game["display"] = display
     compatibility = {
         key: game[key] for key in ("schema_version", "start_node_id", "edges", "variables")
     }

@@ -147,6 +147,12 @@ QPushButton[pill="true"]:hover {
     border-color: #FDA29B;
     color: #B42318;
 }
+QPushButton[pill="true"]:checked {
+    background-color: #D92D20;
+    border-color: #D92D20;
+    color: #FFFFFF;
+    font-weight: bold;
+}
 
 QPushButton[navPill="true"] {
     background-color: transparent;
@@ -470,6 +476,12 @@ QPushButton[pill="true"]:hover {
     background-color: #2A3850;
     border-color: #4EA8DE;
     color: #FFFFFF;
+}
+QPushButton[pill="true"]:checked {
+    background-color: #2563EB;
+    border-color: #60A5FA;
+    color: #FFFFFF;
+    font-weight: bold;
 }
 
 QPushButton[navPill="true"] {

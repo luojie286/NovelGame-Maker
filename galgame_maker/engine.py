@@ -7,6 +7,15 @@ from copy import deepcopy
 from typing import Any
 
 from .conditions import evaluate_condition, validate_condition
+from .effects import (
+    is_identity_camera,
+    normalize_camera,
+    normalize_curtain,
+    normalize_filter,
+    normalize_particle,
+    normalize_reset_camera,
+    normalize_wait,
+)
 from .text_pages import page_end, valid_page_start
 
 
@@ -120,6 +129,42 @@ class StoryEngine:
                         "type": "play_sfx", "asset_id": item["asset_id"],
                         "volume_pct": item.get("volume_pct", 100),
                     })
+                elif kind == "curtain":
+                    state = normalize_curtain(item)
+                    if state["action"] == "close":
+                        self.presentation["curtain"] = state
+                    else:
+                        self.presentation.pop("curtain", None)
+                    self.commands.append({"type": "curtain", **state})
+                elif kind == "camera":
+                    state = normalize_camera(item)
+                    resting = {**state, "shake_intensity": 0}
+                    if is_identity_camera(resting):
+                        self.presentation.pop("camera", None)
+                    else:
+                        self.presentation["camera"] = resting
+                    self.commands.append({"type": "camera", **state})
+                elif kind == "reset_camera":
+                    reset = normalize_reset_camera(item)
+                    self.presentation.pop("camera", None)
+                    self.commands.append({"type": "reset_camera", **reset})
+                elif kind == "particle":
+                    state = normalize_particle(item)
+                    if state["preset"] == "none":
+                        self.presentation.pop("particle", None)
+                    else:
+                        self.presentation["particle"] = state
+                    self.commands.append({"type": "particle", **state})
+                elif kind == "filter":
+                    state = normalize_filter(item)
+                    if state["preset"] == "none":
+                        self.presentation.pop("filter", None)
+                    else:
+                        self.presentation["filter"] = state
+                    self.commands.append({"type": "filter", **state})
+                elif kind == "wait":
+                    wait_state = normalize_wait(item)
+                    self.commands.append({"type": "wait", **wait_state})
                 else:
                     raise StoryError(f"unsupported item type: {kind}")
                 self.item_index += 1

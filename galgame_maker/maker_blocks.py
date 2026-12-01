@@ -21,6 +21,18 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .effects import (
+    CURTAIN_ACTION_LABELS,
+    CURTAIN_MODE_LABELS,
+    FILTER_PRESET_LABELS,
+    PARTICLE_PRESET_LABELS,
+    normalize_camera,
+    normalize_curtain,
+    normalize_filter,
+    normalize_particle,
+    normalize_reset_camera,
+    normalize_wait,
+)
 from .project import resolve_asset_path
 
 BLOCK_META_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -32,9 +44,15 @@ PALETTE_COMMANDS: list[tuple[str, str, str, str]] = [
     ("set_background", "演出", "设置背景", "切换或清除当前舞台背景图 (set_background)"),
     ("show_sprite", "演出", "显示立绘", "在左/中/右槽位显示角色立绘 (show_sprite)"),
     ("hide_sprite", "演出", "隐藏立绘", "移除指定槽位上的立绘 (hide_sprite)"),
+    ("curtain", "演出", "幕布转场", "合上或打开全屏、电影上下黑边等幕布效果 (curtain)"),
+    ("camera", "演出", "镜头运镜", "控制镜头缩放、平移、旋转、震动与暗角 (camera)"),
+    ("reset_camera", "演出", "复位摄像机", "平滑恢复镜头位置、缩放与暗角 (reset_camera)"),
+    ("particle", "演出", "粒子特效", "飘雪、细雨、樱花瓣、星尘或关闭粒子 (particle)"),
+    ("filter", "演出", "画面滤镜", "暖阳、怀旧、清冷、夜幕、黑白回忆等画面滤镜 (filter)"),
     ("play_bgm", "音频", "播放背景音乐", "播放循环或单次背景音乐/歌曲 (play_bgm)"),
     ("stop_bgm", "音频", "停止背景音乐", "停止当前背景音乐 (stop_bgm)"),
     ("play_sfx", "音频", "播放音效", "播放一次性动作或环境音效 (play_sfx)"),
+    ("wait", "流程", "等待", "暂停指定毫秒数以控制演出节奏 (wait)"),
     ("add_choice", "流程", "添加分支选项", "为当前节点增加一个分支选项"),
     ("connect_nodes", "流程", "连接后继节点", "设置到下一节点的条件连接"),
     ("add_node", "流程", "新建剧情节点", "在剧本中创建一个新节点"),
@@ -387,6 +405,200 @@ class ScriptBlockDelegate(QStyledItemDelegate):
             )
             painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
 
+        elif kind == "curtain":
+            norm = normalize_curtain(meta)
+            swatch = QRectF(inner_x, card_rect.center().y() - 9, 18, 18)
+            painter.setBrush(QColor(norm["color"]))
+            painter.setPen(QPen(QColor("#98A2B3") if not self.dark else QColor("#64748B"), 1))
+            painter.drawRoundedRect(swatch, 4, 4)
+            cx = self._draw_pill(
+                painter,
+                swatch.right() + 8,
+                card_rect.center().y() - 10,
+                "🎭 幕布",
+                QColor("#1D2939") if not self.dark else QColor("#312E81"),
+                QColor("#F8FAFC"),
+            )
+            cx = self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                CURTAIN_MODE_LABELS[norm["mode"]],
+                QColor("#FEF3F2") if not self.dark else QColor("#382329"),
+                QColor("#B42318") if not self.dark else QColor("#FCA5A5"),
+            )
+            cx = self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                CURTAIN_ACTION_LABELS[norm["action"]],
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                text_color,
+            )
+            self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                f"{norm['duration_ms']}ms",
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                muted_color,
+            )
+
+        elif kind == "camera":
+            norm = normalize_camera(meta)
+            cx = self._draw_pill(
+                painter,
+                inner_x,
+                card_rect.center().y() - 10,
+                "🎥 镜头",
+                QColor("#EEF4FF") if not self.dark else QColor("#1E3A5F"),
+                QColor("#155EEF") if not self.dark else QColor("#93C5FD"),
+            )
+            cx = self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                f"缩放 {norm['zoom_pct']}%",
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                text_color,
+            )
+            if norm["shake_intensity"] > 0 and cx + 65 < right_edge:
+                cx = self._draw_pill(
+                    painter,
+                    cx,
+                    card_rect.center().y() - 10,
+                    f"震动 {norm['shake_intensity']}",
+                    QColor("#FFFAEB") if not self.dark else QColor("#422C13"),
+                    QColor("#B54708") if not self.dark else QColor("#FDBA74"),
+                )
+            if norm["vignette_pct"] > 0 and cx + 65 < right_edge:
+                cx = self._draw_pill(
+                    painter,
+                    cx,
+                    card_rect.center().y() - 10,
+                    f"暗角 {norm['vignette_pct']}%",
+                    QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                    muted_color,
+                )
+            self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                f"{norm['duration_ms']}ms",
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                muted_color,
+            )
+
+        elif kind == "reset_camera":
+            norm = normalize_reset_camera(meta)
+            cx = self._draw_pill(
+                painter,
+                inner_x,
+                card_rect.center().y() - 10,
+                "🎥 复位摄像机",
+                QColor("#F0F9FF") if not self.dark else QColor("#1A3347"),
+                QColor("#026AA2") if not self.dark else QColor("#7DD3FC"),
+            )
+            self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                f"{norm['duration_ms']}ms",
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                muted_color,
+            )
+
+        elif kind == "particle":
+            norm = normalize_particle(meta)
+            cx = self._draw_pill(
+                painter,
+                inner_x,
+                card_rect.center().y() - 10,
+                "✨ 粒子",
+                QColor("#FDF2FA") if not self.dark else QColor("#3D1E38"),
+                QColor("#C11574") if not self.dark else QColor("#F9A8D4"),
+            )
+            cx = self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                PARTICLE_PRESET_LABELS[norm["preset"]],
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                text_color,
+            )
+            extra = (
+                f"淡出 {norm['fade_ms']}ms"
+                if norm["preset"] == "none"
+                else f"密度 {norm['density']}%"
+            )
+            self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                extra,
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                muted_color,
+            )
+
+        elif kind == "filter":
+            norm = normalize_filter(meta)
+            tint_map = {
+                "none": "#CBD5E1",
+                "warm": "#F59E0B",
+                "sepia": "#A16207",
+                "cool": "#3B82F6",
+                "night": "#312E81",
+                "grayscale": "#64748B",
+            }
+            swatch = QRectF(inner_x, card_rect.center().y() - 9, 18, 18)
+            painter.setBrush(QColor(tint_map.get(norm["preset"], "#CBD5E1")))
+            painter.setPen(QPen(QColor("#98A2B3") if not self.dark else QColor("#64748B"), 1))
+            painter.drawRoundedRect(swatch, 4, 4)
+            cx = self._draw_pill(
+                painter,
+                swatch.right() + 8,
+                card_rect.center().y() - 10,
+                "🎨 滤镜",
+                QColor("#FFFBEB") if not self.dark else QColor("#3B2D16"),
+                QColor("#B45309") if not self.dark else QColor("#FCD34D"),
+            )
+            cx = self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                FILTER_PRESET_LABELS[norm["preset"]],
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                text_color,
+            )
+            if norm["preset"] != "none":
+                self._draw_pill(
+                    painter,
+                    cx,
+                    card_rect.center().y() - 10,
+                    f"强度 {norm['intensity_pct']}%",
+                    QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                    muted_color,
+                )
+
+        elif kind == "wait":
+            norm = normalize_wait(meta)
+            cx = self._draw_pill(
+                painter,
+                inner_x,
+                card_rect.center().y() - 10,
+                "⏱ 等待",
+                QColor("#EFF8FF") if not self.dark else QColor("#172C49"),
+                QColor("#175CD3") if not self.dark else QColor("#7CC4FA"),
+            )
+            self._draw_pill(
+                painter,
+                cx,
+                card_rect.center().y() - 10,
+                f"{norm['duration_ms']}ms",
+                QColor("#F2F4F7") if not self.dark else QColor("#232936"),
+                muted_color,
+            )
+
         # LetsGal-style preview cursor line at bottom of selected card
         if selected:
             line_y = card_rect.bottom() + 2.5
@@ -448,7 +660,7 @@ class QuickInsertPaletteDialog(QDialog):
         layout.addWidget(hint)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("搜索：对白 / 旁白 / 背景 / 立绘 / 音乐 / 音效 / 分支…")
+        self.search_input.setPlaceholderText("搜索：对白 / 旁白 / 幕布 / 镜头 / 粒子 / 滤镜 / 等待 / 音乐…")
         self.search_input.textChanged.connect(self._populate)
         self.search_input.installEventFilter(self)
         layout.addWidget(self.search_input)

@@ -13,12 +13,26 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from .effects import (
+    normalize_camera,
+    normalize_curtain,
+    normalize_particle,
+    normalize_reset_camera,
+)
 from .maker_style import MAKER_STYLESHEET
 from .project import resolve_asset_path
+from .stage_effects import (
+    apply_camera_transform,
+    paint_curtain,
+    paint_particles,
+    paint_screen_filter,
+    paint_vignette,
+    should_dim_sprite,
+)
 
 STAGE_WIDTH = 1920.0
 STAGE_HEIGHT = 1080.0
@@ -57,6 +71,21 @@ class LiveStagePreview(QWidget):
         self.status_hint: str = "选择节点或演出条目即可实时预览画面"
         self.selected_slot: str | None = None
         self.canvas_bg_color: QColor | None = None
+        self.curtain: dict[str, Any] | None = None
+        self.camera: dict[str, Any] | None = None
+        self.particle: dict[str, Any] | None = None
+        self.screen_filter: dict[str, Any] | None = None
+        self.active_character_id: str | None = None
+        self.highlight_speaker: bool = True
+
+        self._time_sec: float = 0.0
+        self._replay_kind: str | None = None
+        self._replay_item: dict[str, Any] | None = None
+        self._replay_elapsed_ms: int = 0
+        self._replay_duration_ms: int = 0
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(33)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self._sprite_rects: dict[str, QRectF] = {}
         self._dragging_slot: str | None = None
@@ -104,11 +133,18 @@ class LiveStagePreview(QWidget):
         dialogue_text: str = "",
         status_hint: str = "",
         choices: list[str] | None = None,
+        *,
+        curtain: dict[str, Any] | None = None,
+        camera: dict[str, Any] | None = None,
+        particle: dict[str, Any] | None = None,
+        screen_filter: dict[str, Any] | None = None,
+        active_character_id: str | None = None,
     ) -> None:
         self.root = root
         self.assets = {a["id"]: a for a in project["assets"]} if project else {}
         self.theme = (project or {}).get("theme") or {}
         settings = (project or {}).get("settings") or {}
+        self.highlight_speaker = bool(settings.get("highlight_speaker", True))
         bg_raw = settings.get("background_color")
         if isinstance(bg_raw, str) and QColor.isValidColorName(bg_raw):
             bg_color = QColor(bg_raw)
@@ -123,8 +159,81 @@ class LiveStagePreview(QWidget):
         self.dialogue_text = dialogue_text
         self.choices = choices or []
         self.status_hint = status_hint
+        self.curtain = curtain
+        self.camera = camera
+        self.particle = particle
+        self.screen_filter = screen_filter
+        self.active_character_id = active_character_id
         self._recompute_sprite_rects()
+        self._sync_anim_timer()
         self.update()
+
+    def _has_active_particle(self) -> bool:
+        return bool(self.particle and self.particle.get("preset", "none") != "none")
+
+    def _sync_anim_timer(self) -> None:
+        needs_tick = self._replay_kind is not None or (self.isVisible() and self._has_active_particle())
+        if needs_tick:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        elif self._anim_timer.isActive():
+            self._anim_timer.stop()
+
+    def _on_anim_tick(self) -> None:
+        self._time_sec += 0.033
+        if self._replay_kind is not None:
+            self._replay_elapsed_ms += 33
+            if self._replay_elapsed_ms >= self._replay_duration_ms:
+                self._replay_kind = None
+                self._replay_item = None
+                self._replay_elapsed_ms = 0
+                self._replay_duration_ms = 0
+                self._sync_anim_timer()
+        self.update()
+
+    def trigger_replay_effect(self, item: dict[str, Any]) -> None:
+        """Animate the selected cinematic performance block directly inside the preview stage."""
+        kind = item.get("type")
+        self._replay_elapsed_ms = 0
+        if kind == "curtain":
+            norm = normalize_curtain(item)
+            self._replay_kind = "curtain"
+            self._replay_item = norm
+            self._replay_duration_ms = max(250, norm["duration_ms"])
+        elif kind == "camera":
+            norm = normalize_camera(item)
+            self._replay_kind = "camera"
+            self._replay_item = norm
+            self._replay_duration_ms = max(250, norm["duration_ms"])
+        elif kind == "reset_camera":
+            norm = normalize_reset_camera(item)
+            self._replay_kind = "reset_camera"
+            self._replay_item = norm
+            self._replay_duration_ms = max(250, norm["duration_ms"])
+        elif kind == "particle":
+            norm = normalize_particle(item)
+            self._time_sec = 0.0
+            self._replay_kind = "particle"
+            self._replay_item = norm
+            self._replay_duration_ms = 1200
+        else:
+            return
+        self._sync_anim_timer()
+        self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_anim_timer()
+
+    def hideEvent(self, event) -> None:
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().closeEvent(event)
 
     def _ordered_sprites(self) -> list[tuple[str, dict[str, Any]]]:
         return sorted(
@@ -269,9 +378,52 @@ class LiveStagePreview(QWidget):
         painter.save()
         painter.translate(ox, oy)
         painter.scale(scale, scale)
-        painter.fillRect(QRectF(0, 0, STAGE_WIDTH, STAGE_HEIGHT), self.canvas_bg_color or QColor("#1A1F2B"))
+        stage_rect = QRectF(0, 0, STAGE_WIDTH, STAGE_HEIGHT)
+        painter.setClipRect(stage_rect)
+        painter.fillRect(stage_rect, self.canvas_bg_color or QColor("#1A1F2B"))
 
-        # 1. Background
+        # Compute live or replaying camera/curtain parameters
+        active_camera = self.camera
+        prev_camera = None
+        cam_t = 1.0
+        shake_intensity = 0.0
+        shake_phase = 0.0
+        active_curtain = self.curtain
+        curtain_progress: float | None = None
+
+        if self._replay_kind and self._replay_item and self._replay_duration_ms > 0:
+            t = max(0.0, min(1.0, self._replay_elapsed_ms / float(self._replay_duration_ms)))
+            if self._replay_kind == "curtain":
+                active_curtain = self._replay_item
+                action = active_curtain.get("action", "close")
+                if action == "close":
+                    curtain_progress = t
+                elif action == "open":
+                    curtain_progress = 1.0 - t
+                else:
+                    curtain_progress = t * 2.0 if t < 0.5 else 2.0 - t * 2.0
+            elif self._replay_kind == "camera":
+                active_camera = self._replay_item
+                cam_t = t
+                shake_intensity = float(self._replay_item.get("shake_intensity", 0))
+                shake_phase = t if shake_intensity > 0 else 0.0
+            elif self._replay_kind == "reset_camera":
+                prev_camera = self.camera
+                active_camera = None
+                cam_t = t
+
+        # 1. Camera-transformed World Space (Background + Sprites)
+        painter.save()
+        vignette_pct = apply_camera_transform(
+            painter,
+            active_camera,
+            prev_camera=prev_camera,
+            anim_t=cam_t,
+            shake_intensity=shake_intensity,
+            shake_phase=shake_phase,
+            stage_w=STAGE_WIDTH,
+            stage_h=STAGE_HEIGHT,
+        )
         if self.background_id:
             image = self._load_image(self.background_id)
             if not image.isNull():
@@ -282,11 +434,21 @@ class LiveStagePreview(QWidget):
                     image,
                 )
 
-        # 2. Sprites (with optional interactive selection overlay)
+        # 2. Sprites (with speaker auto-highlight/dimming & interactive selection overlay)
         self._recompute_sprite_rects()
         for slot, sprite in self._ordered_sprites():
             rect = self._sprite_rects[slot]
             image = self._load_image(sprite["asset_id"])
+            asset = self.assets.get(sprite["asset_id"])
+            dimmed = should_dim_sprite(
+                sprite,
+                asset,
+                self.active_character_id,
+                highlight_speaker=self.highlight_speaker,
+            )
+            painter.save()
+            if dimmed:
+                painter.setOpacity(0.68)
             if not image.isNull():
                 painter.drawImage(rect, image)
             else:
@@ -298,6 +460,7 @@ class LiveStagePreview(QWidget):
                 font.setPixelSize(28)
                 painter.setFont(font)
                 painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"立绘 ({slot})")
+            painter.restore()
 
             if self.interactive and slot == self.selected_slot:
                 placement = self._normalized_placement(slot, sprite)
@@ -319,6 +482,13 @@ class LiveStagePreview(QWidget):
                     Qt.AlignmentFlag.AlignCenter,
                     f"{slot} · ({placement['x']}, {placement['y']}) · {placement['scale_pct']}%",
                 )
+        painter.restore()
+
+        # 2b. Screen-space Cinematic Effects (Filter -> Particles -> Vignette -> Curtain)
+        paint_screen_filter(painter, stage_rect, self.screen_filter)
+        paint_particles(painter, stage_rect, self.particle, time_sec=self._time_sec)
+        paint_vignette(painter, stage_rect, vignette_pct)
+        paint_curtain(painter, stage_rect, active_curtain, progress=curtain_progress)
 
         # 3. Dialogue box (theme-aware)
         if self.dialogue_text or self.speaker:

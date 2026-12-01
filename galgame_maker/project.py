@@ -31,6 +31,7 @@ DEFAULT_PROJECT_SETTINGS = {
     "background_color": "#000000",
     "autosave_enabled": True,
     "autosave_interval_sec": 60,
+    "highlight_speaker": True,
 }
 ROOT_REQUIRED = {
     "schema_version", "project_id", "title", "start_node_id",
@@ -197,6 +198,8 @@ def validate_project(data: Any, directory: Path | str) -> None:
                 raise ProjectFormatError(
                     "settings.autosave_interval_sec must be an integer between 10 and 3600"
                 )
+        if "highlight_speaker" in settings and type(settings["highlight_speaker"]) is not bool:
+            raise ProjectFormatError("settings.highlight_speaker must be a boolean")
 
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:

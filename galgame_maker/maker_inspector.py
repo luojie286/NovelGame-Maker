@@ -6,12 +6,15 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,6 +28,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .effects import (
+    CURTAIN_ACTION_LABELS,
+    CURTAIN_ACTIONS,
+    CURTAIN_MODE_LABELS,
+    CURTAIN_MODES,
+    FILTER_PRESET_LABELS,
+    FILTER_PRESETS,
+    HEX_COLOR_PATTERN,
+    PARTICLE_PRESET_LABELS,
+    PARTICLE_PRESETS,
+    WAIT_PRESET_DURATIONS,
+    normalize_camera,
+    normalize_curtain,
+    normalize_filter,
+    normalize_particle,
+    normalize_reset_camera,
+    normalize_wait,
+)
 from .project import resolve_asset_path
 from .script_composer import ParsedScriptLine, parse_quick_script
 
@@ -80,6 +101,23 @@ class QuickComposerBar(QFrame):
             pills_row.addWidget(btn)
         pills_row.addStretch()
         layout.addLayout(pills_row)
+
+        effects_row = QHBoxLayout()
+        effects_row.setSpacing(5)
+        for label, action_id in (
+            ("+ 幕布", "curtain"),
+            ("+ 镜头", "camera"),
+            ("⟲ 复位镜头", "reset_camera"),
+            ("+ 粒子", "particle"),
+            ("+ 滤镜", "filter"),
+            ("+ 等待", "wait"),
+        ):
+            btn = QPushButton(label)
+            btn.setProperty("pill", True)
+            btn.clicked.connect(lambda _=False, aid=action_id: self.quick_action_requested.emit(aid))
+            effects_row.addWidget(btn)
+        effects_row.addStretch()
+        layout.addLayout(effects_row)
 
     def refresh_characters(self, characters: list[dict[str, Any]]) -> None:
         current_id = self.speaker_combo.currentData()
@@ -342,6 +380,229 @@ class ItemPropertyInspector(QFrame):
         hide_layout.addWidget(self.hide_slot_combo, 1)
         self.stack.addWidget(hide_page)
 
+        # Page 7: curtain inspector (LetsGal Studio style)
+        curtain_page = QWidget()
+        curtain_layout = QVBoxLayout(curtain_page)
+        curtain_layout.setContentsMargins(0, 0, 0, 0)
+        curtain_layout.setSpacing(6)
+        mode_row, self.curtain_mode_group, self.curtain_mode_buttons = self._make_pill_toggle_group(
+            [(m, CURTAIN_MODE_LABELS[m]) for m in CURTAIN_MODES],
+            self._on_curtain_changed,
+        )
+        mode_wrap = QHBoxLayout()
+        mode_wrap.addWidget(QLabel("模式"))
+        mode_wrap.addLayout(mode_row, 1)
+        curtain_layout.addLayout(mode_wrap)
+
+        action_row, self.curtain_action_group, self.curtain_action_buttons = self._make_pill_toggle_group(
+            [(a, CURTAIN_ACTION_LABELS[a]) for a in CURTAIN_ACTIONS],
+            self._on_curtain_changed,
+        )
+        action_wrap = QHBoxLayout()
+        action_wrap.addWidget(QLabel("动作"))
+        action_wrap.addLayout(action_row, 1)
+        curtain_layout.addLayout(action_wrap)
+
+        dur_row, self.curtain_duration_slider, self.curtain_duration_spin = self._make_slider_spin(
+            "时长", 0, 10000, " ms", self._on_curtain_changed
+        )
+        curtain_layout.addLayout(dur_row)
+
+        color_row = QHBoxLayout()
+        color_row.setSpacing(6)
+        color_row.addWidget(QLabel("颜色"))
+        self.curtain_color_swatch = QPushButton()
+        self.curtain_color_swatch.setFixedSize(24, 24)
+        self.curtain_color_swatch.clicked.connect(self._pick_curtain_color)
+        color_row.addWidget(self.curtain_color_swatch)
+        self.curtain_color_input = QLineEdit("#000000")
+        self.curtain_color_input.setMaximumWidth(96)
+        self.curtain_color_input.textChanged.connect(self._on_curtain_color_text_changed)
+        color_row.addWidget(self.curtain_color_input)
+        for hex_val, hex_label in (("#000000", "黑"), ("#FFFFFF", "白"), ("#7F1D1D", "深红")):
+            btn = QPushButton(hex_label)
+            btn.setProperty("pill", True)
+            btn.clicked.connect(lambda _=False, c=hex_val: self.curtain_color_input.setText(c))
+            color_row.addWidget(btn)
+        color_row.addStretch()
+        curtain_layout.addLayout(color_row)
+        self.stack.addWidget(curtain_page)
+
+        # Page 8: camera inspector
+        camera_page = QWidget()
+        camera_layout = QVBoxLayout(camera_page)
+        camera_layout.setContentsMargins(0, 0, 0, 0)
+        camera_layout.setSpacing(6)
+
+        cam_row1 = QHBoxLayout()
+        cam_row1.setSpacing(6)
+        self.camera_zoom_spin = self._make_spin(50, 250, "%", "缩放 ", self._on_camera_changed)
+        self.camera_x_spin = self._make_spin(-960, 960, "", "X ", self._on_camera_changed)
+        self.camera_y_spin = self._make_spin(-540, 540, "", "Y ", self._on_camera_changed)
+        self.camera_rot_spin = self._make_spin(-45, 45, "°", "旋转 ", self._on_camera_changed)
+        for w in (self.camera_zoom_spin, self.camera_x_spin, self.camera_y_spin, self.camera_rot_spin):
+            cam_row1.addWidget(w)
+        camera_layout.addLayout(cam_row1)
+
+        cam_row2 = QHBoxLayout()
+        cam_row2.setSpacing(6)
+        self.camera_shake_spin = self._make_spin(0, 40, "", "震动 ", self._on_camera_changed)
+        self.camera_vignette_spin = self._make_spin(0, 100, "%", "暗角 ", self._on_camera_changed)
+        self.camera_duration_spin = self._make_spin(0, 10000, "ms", "时长 ", self._on_camera_changed)
+        cam_reset_btn = QPushButton("重置默认")
+        cam_reset_btn.setProperty("pill", True)
+        cam_reset_btn.clicked.connect(self._reset_camera_fields)
+        for w in (self.camera_shake_spin, self.camera_vignette_spin, self.camera_duration_spin):
+            cam_row2.addWidget(w)
+        cam_row2.addWidget(cam_reset_btn)
+        camera_layout.addLayout(cam_row2)
+        self.stack.addWidget(camera_page)
+
+        # Page 9: reset_camera inspector
+        reset_cam_page = QWidget()
+        reset_cam_layout = QVBoxLayout(reset_cam_page)
+        reset_cam_layout.setContentsMargins(0, 0, 0, 0)
+        rc_row, self.reset_cam_duration_slider, self.reset_cam_duration_spin = self._make_slider_spin(
+            "复位过渡", 0, 10000, " ms", self._on_reset_camera_changed
+        )
+        reset_cam_layout.addLayout(rc_row)
+        self.stack.addWidget(reset_cam_page)
+
+        # Page 10: particle inspector
+        particle_page = QWidget()
+        particle_layout = QVBoxLayout(particle_page)
+        particle_layout.setContentsMargins(0, 0, 0, 0)
+        particle_layout.setSpacing(6)
+        p_form = QFormLayout()
+        p_form.setSpacing(6)
+        self.particle_preset_combo = QComboBox()
+        for preset in PARTICLE_PRESETS:
+            self.particle_preset_combo.addItem(PARTICLE_PRESET_LABELS[preset], preset)
+        self.particle_preset_combo.currentIndexChanged.connect(self._on_particle_changed)
+        p_form.addRow("粒子预设", self.particle_preset_combo)
+        particle_layout.addLayout(p_form)
+
+        pd_row, self.particle_density_slider, self.particle_density_spin = self._make_slider_spin(
+            "密度", 10, 100, "%", self._on_particle_changed
+        )
+        particle_layout.addLayout(pd_row)
+
+        pf_row, self.particle_fade_slider, self.particle_fade_spin = self._make_slider_spin(
+            "淡入淡出", 0, 5000, " ms", self._on_particle_changed
+        )
+        particle_layout.addLayout(pf_row)
+        self.stack.addWidget(particle_page)
+
+        # Page 11: filter inspector
+        filter_page = QWidget()
+        filter_layout = QVBoxLayout(filter_page)
+        filter_layout.setContentsMargins(0, 0, 0, 0)
+        filter_layout.setSpacing(6)
+        f_form = QFormLayout()
+        f_form.setSpacing(6)
+        self.filter_preset_combo = QComboBox()
+        for preset in FILTER_PRESETS:
+            self.filter_preset_combo.addItem(FILTER_PRESET_LABELS[preset], preset)
+        self.filter_preset_combo.currentIndexChanged.connect(self._on_filter_changed)
+        f_form.addRow("滤镜风格", self.filter_preset_combo)
+        filter_layout.addLayout(f_form)
+
+        fi_row, self.filter_intensity_slider, self.filter_intensity_spin = self._make_slider_spin(
+            "强度", 0, 100, "%", self._on_filter_changed
+        )
+        filter_layout.addLayout(fi_row)
+        self.stack.addWidget(filter_page)
+
+        # Page 12: wait inspector
+        wait_page = QWidget()
+        wait_layout = QVBoxLayout(wait_page)
+        wait_layout.setContentsMargins(0, 0, 0, 0)
+        wait_layout.setSpacing(6)
+        w_presets = QHBoxLayout()
+        w_presets.setSpacing(4)
+        w_presets.addWidget(QLabel("快捷时长"))
+        for ms_val in WAIT_PRESET_DURATIONS:
+            btn = QPushButton(f"{ms_val}ms")
+            btn.setProperty("pill", True)
+            btn.clicked.connect(lambda _=False, v=ms_val: self.wait_duration_spin.setValue(v))
+            w_presets.addWidget(btn)
+        w_presets.addStretch()
+        wait_layout.addLayout(w_presets)
+
+        w_row, self.wait_duration_slider, self.wait_duration_spin = self._make_slider_spin(
+            "等待时长", 50, 10000, " ms", self._on_wait_changed
+        )
+        wait_layout.addLayout(w_row)
+        self.stack.addWidget(wait_page)
+
+    def _make_spin(self, low: int, high: int, suffix: str, prefix: str, on_change) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(low, high)
+        if suffix:
+            spin.setSuffix(suffix)
+        if prefix:
+            spin.setPrefix(prefix)
+        spin.valueChanged.connect(on_change)
+        return spin
+
+    def _make_slider_spin(
+        self,
+        label: str,
+        low: int,
+        high: int,
+        suffix: str,
+        on_change,
+    ) -> tuple[QHBoxLayout, QSlider, QSpinBox]:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(QLabel(label))
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(low, high)
+        spin = QSpinBox()
+        spin.setRange(low, high)
+        spin.setSuffix(suffix)
+
+        def from_slider(val: int) -> None:
+            if not spin.signalsBlocked():
+                spin.blockSignals(True)
+                spin.setValue(val)
+                spin.blockSignals(False)
+            on_change()
+
+        def from_spin(val: int) -> None:
+            if not slider.signalsBlocked():
+                slider.blockSignals(True)
+                slider.setValue(val)
+                slider.blockSignals(False)
+            on_change()
+
+        slider.valueChanged.connect(from_slider)
+        spin.valueChanged.connect(from_spin)
+        row.addWidget(slider, 1)
+        row.addWidget(spin)
+        return row, slider, spin
+
+    def _make_pill_toggle_group(
+        self,
+        options: list[tuple[str, str]],
+        on_select,
+    ) -> tuple[QHBoxLayout, QButtonGroup, dict[str, QPushButton]]:
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        buttons: dict[str, QPushButton] = {}
+        for key, label in options:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setProperty("pill", True)
+            group.addButton(btn)
+            buttons[key] = btn
+            row.addWidget(btn)
+        group.buttonClicked.connect(lambda _btn: on_select())
+        row.addStretch()
+        return row, group, buttons
+
     def focus_text_editor(self) -> None:
         if self.stack.currentIndex() == 1:
             self.text_edit.setFocus()
@@ -465,6 +726,61 @@ class ItemPropertyInspector(QFrame):
                 idx = self.hide_slot_combo.findData(item.get("slot", "center"))
                 self.hide_slot_combo.setCurrentIndex(max(0, idx))
                 self.stack.setCurrentIndex(6)
+            elif kind == "curtain":
+                self.title_label.setText("幕布转场")
+                norm = normalize_curtain(item)
+                for key, btn in self.curtain_mode_buttons.items():
+                    btn.setChecked(key == norm["mode"])
+                for key, btn in self.curtain_action_buttons.items():
+                    btn.setChecked(key == norm["action"])
+                self.curtain_duration_slider.setValue(norm["duration_ms"])
+                self.curtain_duration_spin.setValue(norm["duration_ms"])
+                self.curtain_color_input.setText(norm["color"])
+                self._sync_curtain_swatch(norm["color"])
+                self.stack.setCurrentIndex(7)
+            elif kind == "camera":
+                self.title_label.setText("镜头运镜")
+                norm = normalize_camera(item)
+                self.camera_zoom_spin.setValue(norm["zoom_pct"])
+                self.camera_x_spin.setValue(norm["offset_x"])
+                self.camera_y_spin.setValue(norm["offset_y"])
+                self.camera_rot_spin.setValue(norm["rotation_deg"])
+                self.camera_shake_spin.setValue(norm["shake_intensity"])
+                self.camera_vignette_spin.setValue(norm["vignette_pct"])
+                self.camera_duration_spin.setValue(norm["duration_ms"])
+                self.stack.setCurrentIndex(8)
+            elif kind == "reset_camera":
+                self.title_label.setText("复位摄像机")
+                norm = normalize_reset_camera(item)
+                self.reset_cam_duration_slider.setValue(norm["duration_ms"])
+                self.reset_cam_duration_spin.setValue(norm["duration_ms"])
+                self.stack.setCurrentIndex(9)
+            elif kind == "particle":
+                self.title_label.setText("粒子特效")
+                norm = normalize_particle(item)
+                self.particle_preset_combo.setCurrentIndex(
+                    max(0, self.particle_preset_combo.findData(norm["preset"]))
+                )
+                self.particle_density_slider.setValue(norm["density"])
+                self.particle_density_spin.setValue(norm["density"])
+                self.particle_fade_slider.setValue(norm["fade_ms"])
+                self.particle_fade_spin.setValue(norm["fade_ms"])
+                self.stack.setCurrentIndex(10)
+            elif kind == "filter":
+                self.title_label.setText("画面滤镜")
+                norm = normalize_filter(item)
+                self.filter_preset_combo.setCurrentIndex(
+                    max(0, self.filter_preset_combo.findData(norm["preset"]))
+                )
+                self.filter_intensity_slider.setValue(norm["intensity_pct"])
+                self.filter_intensity_spin.setValue(norm["intensity_pct"])
+                self.stack.setCurrentIndex(11)
+            elif kind == "wait":
+                self.title_label.setText("等待")
+                norm = normalize_wait(item)
+                self.wait_duration_slider.setValue(norm["duration_ms"])
+                self.wait_duration_spin.setValue(norm["duration_ms"])
+                self.stack.setCurrentIndex(12)
             else:
                 self.title_label.setText(f"演出条目 · {kind}")
                 self.generic_summary.setText(f"演出指令：{kind}")
@@ -578,6 +894,96 @@ class ItemPropertyInspector(QFrame):
         if self._loading or self._item is None or self._item["type"] != "hide_sprite":
             return
         self._item["slot"] = self.hide_slot_combo.currentData() or "center"
+        self.item_modified.emit(self._item["id"])
+
+    def _sync_curtain_swatch(self, hex_color: str) -> None:
+        cleaned = hex_color.strip()
+        if HEX_COLOR_PATTERN.fullmatch(cleaned):
+            self.curtain_color_swatch.setStyleSheet(
+                f"background-color: {cleaned.upper()}; border: 1px solid #98A2B3; border-radius: 5px;"
+            )
+
+    def _pick_curtain_color(self) -> None:
+        if self._item is None or self._item["type"] != "curtain":
+            return
+        raw = self.curtain_color_input.text().strip()
+        initial = QColor(raw) if QColor.isValidColorName(raw) else QColor("#000000")
+        chosen = QColorDialog.getColor(initial, self, "选择幕布颜色")
+        if chosen.isValid():
+            self.curtain_color_input.setText(chosen.name().upper())
+
+    def _on_curtain_color_text_changed(self, text: str) -> None:
+        cleaned = text.strip()
+        if HEX_COLOR_PATTERN.fullmatch(cleaned):
+            self._sync_curtain_swatch(cleaned)
+            self._on_curtain_changed()
+
+    def _on_curtain_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "curtain":
+            return
+        mode = next((k for k, b in self.curtain_mode_buttons.items() if b.isChecked()), "fullscreen")
+        action = next((k for k, b in self.curtain_action_buttons.items() if b.isChecked()), "close")
+        raw_color = self.curtain_color_input.text().strip()
+        color = raw_color.upper() if HEX_COLOR_PATTERN.fullmatch(raw_color) else self._item.get("color", "#000000")
+        self._item["mode"] = mode
+        self._item["action"] = action
+        self._item["duration_ms"] = int(self.curtain_duration_spin.value())
+        self._item["color"] = color
+        self.item_modified.emit(self._item["id"])
+
+    def _reset_camera_fields(self) -> None:
+        if self._item is None or self._item["type"] != "camera":
+            return
+        self._loading = True
+        try:
+            self.camera_zoom_spin.setValue(100)
+            self.camera_x_spin.setValue(0)
+            self.camera_y_spin.setValue(0)
+            self.camera_rot_spin.setValue(0)
+            self.camera_shake_spin.setValue(0)
+            self.camera_vignette_spin.setValue(0)
+            self.camera_duration_spin.setValue(500)
+        finally:
+            self._loading = False
+        self._on_camera_changed()
+
+    def _on_camera_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "camera":
+            return
+        self._item["zoom_pct"] = int(self.camera_zoom_spin.value())
+        self._item["offset_x"] = int(self.camera_x_spin.value())
+        self._item["offset_y"] = int(self.camera_y_spin.value())
+        self._item["rotation_deg"] = int(self.camera_rot_spin.value())
+        self._item["shake_intensity"] = int(self.camera_shake_spin.value())
+        self._item["vignette_pct"] = int(self.camera_vignette_spin.value())
+        self._item["duration_ms"] = int(self.camera_duration_spin.value())
+        self.item_modified.emit(self._item["id"])
+
+    def _on_reset_camera_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "reset_camera":
+            return
+        self._item["duration_ms"] = int(self.reset_cam_duration_spin.value())
+        self.item_modified.emit(self._item["id"])
+
+    def _on_particle_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "particle":
+            return
+        self._item["preset"] = self.particle_preset_combo.currentData() or "none"
+        self._item["density"] = int(self.particle_density_spin.value())
+        self._item["fade_ms"] = int(self.particle_fade_spin.value())
+        self.item_modified.emit(self._item["id"])
+
+    def _on_filter_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "filter":
+            return
+        self._item["preset"] = self.filter_preset_combo.currentData() or "none"
+        self._item["intensity_pct"] = int(self.filter_intensity_spin.value())
+        self.item_modified.emit(self._item["id"])
+
+    def _on_wait_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "wait":
+            return
+        self._item["duration_ms"] = int(self.wait_duration_spin.value())
         self.item_modified.emit(self._item["id"])
 
 
