@@ -6,7 +6,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QModelIndex, QRect, Qt
+from PySide6.QtCore import QModelIndex, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem
 
@@ -15,6 +15,7 @@ from galgame_maker.effects import (
     FILTER_PRESETS,
     PARTICLE_PRESETS,
     default_performance_fields,
+    normalize_particle,
 )
 from galgame_maker.engine import StoryEngine
 from galgame_maker.maker import MakerWindow
@@ -460,6 +461,205 @@ class CinematicPerformanceTests(unittest.TestCase):
                 window.close()
                 window.deleteLater()
                 self.app.processEvents()
+
+
+class PR6ReviewRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_non_first_camera_and_reset_tween_preserve_from_ne_to(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "cam_tween"
+            project = create_project(root, "镜头补间回归")
+            n1 = new_id()
+            project["start_node_id"] = n1
+            project["nodes"] = [
+                {
+                    "id": n1,
+                    "name": "主节",
+                    "items": [
+                        {"id": new_id(), "type": "narration", "text": "第一句"},
+                        {
+                            "id": new_id(),
+                            "type": "camera",
+                            "zoom_pct": 140,
+                            "offset_x": 60,
+                            "offset_y": -20,
+                            "rotation_deg": 0,
+                            "shake_intensity": 0,
+                            "vignette_pct": 25,
+                            "duration_ms": 400,
+                        },
+                        {"id": new_id(), "type": "narration", "text": "第二句"},
+                        {"id": new_id(), "type": "reset_camera", "duration_ms": 350},
+                        {"id": new_id(), "type": "narration", "text": "第三句"},
+                    ],
+                    "choices": [],
+                    "ending": {"credits_video_asset_id": None},
+                }
+            ]
+            game = compile_game(project, root)
+            player = PlayerWindow(game, root, auto_start=True, autosave=False)
+            try:
+                self.assertIsNot(player.stage.presentation, player.engine.presentation)
+                # Reveal first line then advance to second line (camera zooms to 140%)
+                player.advance()
+                player.advance()
+                self.assertGreater(player.stage._cam_duration_ms, 0)
+                self.assertIsNone(player.stage._cam_from)
+                self.assertIsNotNone(player.stage._cam_to)
+                self.assertEqual(player.stage._cam_to["zoom_pct"], 140)
+                self.assertNotEqual(player.stage._cam_from, player.stage._cam_to)
+
+                # Reveal second line then advance to third line (reset_camera from 140% -> None)
+                player.advance()
+                player.advance()
+                self.assertGreater(player.stage._cam_duration_ms, 0)
+                self.assertIsNotNone(player.stage._cam_from)
+                self.assertEqual(player.stage._cam_from["zoom_pct"], 140)
+                self.assertIsNone(player.stage._cam_to)
+                self.assertNotEqual(player.stage._cam_from, player.stage._cam_to)
+
+                player.stage.reset_effects()
+                self.assertEqual(player.stage.presentation, {})
+            finally:
+                player.close()
+                player.deleteLater()
+                self.app.processEvents()
+
+    def test_wait_before_choice_and_sequential_cameras(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "wait_choice"
+            project = create_project(root, "选项等待")
+            n1, n2 = new_id(), new_id()
+            c1 = new_id()
+            project["start_node_id"] = n1
+            project["nodes"] = [
+                {
+                    "id": n1,
+                    "name": "队列",
+                    "items": [
+                        {
+                            "id": new_id(),
+                            "type": "camera",
+                            "zoom_pct": 120,
+                            "offset_x": 0,
+                            "offset_y": 0,
+                            "rotation_deg": 0,
+                            "shake_intensity": 0,
+                            "vignette_pct": 0,
+                            "duration_ms": 250,
+                        },
+                        {
+                            "id": new_id(),
+                            "type": "camera",
+                            "zoom_pct": 150,
+                            "offset_x": 0,
+                            "offset_y": 0,
+                            "rotation_deg": 0,
+                            "shake_intensity": 0,
+                            "vignette_pct": 0,
+                            "duration_ms": 250,
+                        },
+                        {"id": new_id(), "type": "wait", "duration_ms": 300},
+                    ],
+                    "choices": [{"id": c1, "text": "继续"}],
+                    "ending": None,
+                },
+                {
+                    "id": n2,
+                    "name": "结局",
+                    "items": [{"id": new_id(), "type": "narration", "text": "完"}],
+                    "choices": [],
+                    "ending": {"credits_video_asset_id": None},
+                },
+            ]
+            project["edges"] = [
+                {
+                    "id": new_id(),
+                    "from_node_id": n1,
+                    "to_node_id": n2,
+                    "condition": {"kind": "choice", "op": "eq", "choice_id": c1},
+                    "effects": [],
+                }
+            ]
+            game = compile_game(project, root)
+            player = PlayerWindow(game, root, auto_start=True, autosave=False)
+            try:
+                # First camera queued sequentially before second camera & wait & choice
+                self.assertEqual(player.engine.phase, "waiting_choice")
+                self.assertTrue(player._wait_timer.isActive())
+                self.assertEqual(player.stage._cam_to["zoom_pct"], 120)
+                self.assertEqual([c["type"] for c in player._command_queue], ["camera", "wait"])
+                self.assertEqual(player.choice_layout.count(), 0)
+
+                # Clicking/advancing skips remaining queue and reveals choices immediately
+                player.advance()
+                self.assertFalse(player._wait_timer.isActive())
+                self.assertEqual(len(player._command_queue), 0)
+                self.assertEqual(player.choice_layout.count(), 1)
+                self.assertEqual(player.stage.presentation["camera"]["zoom_pct"], 150)
+            finally:
+                player.close()
+                player.deleteLater()
+                self.app.processEvents()
+
+    def test_particle_default_curtain_open_inherit_and_stage_camera_inversion(self):
+        self.assertEqual(normalize_particle({})["preset"], "none")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "curtain_inherit"
+            project = create_project(root, "幕布继承")
+            n1 = new_id()
+            project["start_node_id"] = n1
+            project["nodes"] = [
+                {
+                    "id": n1,
+                    "name": "测试",
+                    "items": [
+                        {
+                            "id": new_id(),
+                            "type": "curtain",
+                            "action": "close",
+                            "mode": "letterbox_tb",
+                            "duration_ms": 200,
+                            "color": "#112233",
+                        },
+                        {"id": new_id(), "type": "narration", "text": "合上"},
+                        {"id": new_id(), "type": "curtain", "action": "open", "duration_ms": 200},
+                        {"id": new_id(), "type": "narration", "text": "打开"},
+                    ],
+                    "choices": [],
+                    "ending": {"credits_video_asset_id": None},
+                }
+            ]
+            game = compile_game(project, root)
+            engine = StoryEngine(game)
+            _ = engine.take_commands()
+            engine.advance()
+            open_cmds = [c for c in engine.take_commands() if c["type"] == "curtain"]
+            self.assertEqual(len(open_cmds), 1)
+            self.assertEqual(open_cmds[0]["mode"], "letterbox_tb")
+            self.assertEqual(open_cmds[0]["color"], "#112233")
+
+        stage = LiveStagePreview(interactive=True)
+        try:
+            stage.resize(1920, 1080)
+            stage.camera = {
+                "zoom_pct": 200,
+                "offset_x": 0,
+                "offset_y": 0,
+                "rotation_deg": 0,
+                "shake_intensity": 0,
+                "vignette_pct": 0,
+            }
+            # Center stays at center; half-way to right edge (1920-960=960 -> +480 in world when zoomed 2x)
+            mapped = stage.widget_to_stage(QPointF(960.0 + 480.0, 540.0))
+            self.assertAlmostEqual(mapped.x(), 960.0 + 240.0, delta=1.0)
+            self.assertAlmostEqual(mapped.y(), 540.0, delta=1.0)
+        finally:
+            stage.close()
 
 
 if __name__ == "__main__":

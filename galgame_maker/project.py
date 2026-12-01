@@ -228,8 +228,11 @@ def create_project(
     settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     root = Path(directory)
-    if root.exists() and any(root.iterdir()):
-        raise FileExistsError(f"project directory is not empty: {root}")
+    if root.exists():
+        if not root.is_dir():
+            raise FileExistsError(f"target path exists and is not a directory: {root}")
+        if any(root.iterdir()):
+            raise FileExistsError(f"project directory is not empty: {root}")
     data: dict[str, Any] = {
         "schema_version": PROJECT_VERSION,
         "project_id": new_id(),
@@ -265,6 +268,8 @@ def save_project(
     record_version: bool = False,
     version_label: str = "保存快照",
     skip_if_unchanged: bool = True,
+    max_auto_versions: int | None = None,
+    verify_existing_blobs: bool = True,
 ) -> None:
     root = Path(directory)
     if not (root / "project.json").is_file():
@@ -280,6 +285,8 @@ def save_project(
             label=version_label,
             auto=True,
             skip_if_unchanged=skip_if_unchanged,
+            max_auto_versions=max_auto_versions,
+            verify_existing_blobs=verify_existing_blobs,
         )
 
 
@@ -379,7 +386,12 @@ def replace_asset(
             temporary.unlink(missing_ok=True)
 
 
-def verify_assets(directory: Path | str, data: dict[str, Any]) -> list[dict[str, str]]:
+def verify_assets(
+    directory: Path | str,
+    data: dict[str, Any],
+    *,
+    hash_cache: dict[tuple[str, int, int], str] | None = None,
+) -> list[dict[str, str]]:
     """Recompute SHA-256 for every asset in the project and return any issues."""
     root = Path(directory)
     issues: list[dict[str, str]] = []
@@ -392,17 +404,33 @@ def verify_assets(directory: Path | str, data: dict[str, Any]) -> list[dict[str,
                 "path": asset.get("path", ""), "issue": str(error),
             })
             continue
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                issues.append({
+                    "asset_id": asset["id"], "name": asset["name"],
+                    "path": asset["path"], "issue": "missing",
+                })
+                continue
+            stat = path.stat()
+            cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+            actual_sha: str | None = (
+                hash_cache.get(cache_key) if hash_cache is not None else None
+            )
+            if actual_sha is None:
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+                actual_sha = digest.hexdigest()
+                if hash_cache is not None:
+                    hash_cache[cache_key] = actual_sha
+        except OSError:
             issues.append({
                 "asset_id": asset["id"], "name": asset["name"],
-                "path": asset["path"], "issue": "missing",
+                "path": asset["path"], "issue": "unreadable",
             })
             continue
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-        if digest.hexdigest() != asset["sha256"]:
+        if actual_sha != asset["sha256"]:
             issues.append({
                 "asset_id": asset["id"], "name": asset["name"],
                 "path": asset["path"], "issue": "mismatch",

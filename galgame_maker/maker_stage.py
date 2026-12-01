@@ -35,7 +35,9 @@ from .project import resolve_asset_path
 from .rich_text import has_rich_markup, parse_rich_spans, spans_to_qt_html
 from .stage_effects import (
     apply_camera_transform,
+    invert_camera_point,
     paint_curtain,
+    paint_dimmed_sprite,
     paint_particles,
     paint_screen_filter,
     paint_vignette,
@@ -116,7 +118,10 @@ class LiveStagePreview(QWidget):
 
     def widget_to_stage(self, pos: QPointF) -> QPointF:
         scale, ox, oy = self._stage_transform()
-        return QPointF((pos.x() - ox) / scale, (pos.y() - oy) / scale)
+        stage_pt = QPointF((pos.x() - ox) / scale, (pos.y() - oy) / scale)
+        return invert_camera_point(
+            stage_pt, self.camera, stage_w=STAGE_WIDTH, stage_h=STAGE_HEIGHT
+        )
 
     def _load_image(self, asset_id: str) -> QImage:
         if self.root is None or asset_id not in self.assets:
@@ -188,6 +193,9 @@ class LiveStagePreview(QWidget):
             self._anim_timer.stop()
 
     def _on_anim_tick(self) -> None:
+        win = self.window()
+        if not self.isVisible() or (win is not None and win.isMinimized()):
+            return
         self._time_sec += 0.033
         if self._replay_kind is not None:
             self._replay_elapsed_ms += 33
@@ -455,11 +463,14 @@ class LiveStagePreview(QWidget):
                 highlight_speaker=self.highlight_speaker,
             )
             painter.save()
-            if dimmed:
-                painter.setOpacity(0.68)
             if not image.isNull():
-                painter.drawImage(rect, image)
+                if dimmed:
+                    paint_dimmed_sprite(painter, rect, image)
+                else:
+                    painter.drawImage(rect, image)
             else:
+                if dimmed:
+                    painter.setOpacity(0.68)
                 painter.setBrush(QColor(60, 95, 135, 90))
                 painter.setPen(QPen(QColor("#5FA8D3"), 3, Qt.PenStyle.DashLine))
                 painter.drawRoundedRect(rect, 16, 16)
@@ -494,7 +505,12 @@ class LiveStagePreview(QWidget):
 
         # 2b. Screen-space Cinematic Effects (Filter -> Particles -> Vignette -> Curtain)
         paint_screen_filter(painter, stage_rect, self.screen_filter)
-        paint_particles(painter, stage_rect, self.particle, time_sec=self._time_sec)
+        active_particle = (
+            self._replay_item
+            if self._replay_kind == "particle" and self._replay_item
+            else self.particle
+        )
+        paint_particles(painter, stage_rect, active_particle, time_sec=self._time_sec)
         paint_vignette(painter, stage_rect, vignette_pct)
         paint_curtain(painter, stage_rect, active_curtain, progress=curtain_progress)
 

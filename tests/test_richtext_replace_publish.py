@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 
 from galgame_maker.engine import StoryEngine
 from galgame_maker.maker import MakerWindow
@@ -21,7 +21,7 @@ from galgame_maker.maker_replace import (
 )
 from galgame_maker.maker_stage import LiveStagePreview
 from galgame_maker.player import PlayerWindow
-from galgame_maker.project import create_project, import_asset, new_id
+from galgame_maker.project import create_project, import_asset, new_id, verify_assets
 from galgame_maker.rich_text import (
     RichSpan,
     extract_variable_names,
@@ -365,6 +365,119 @@ class RichTextReplacePublishTests(unittest.TestCase):
                 window.close()
                 window.deleteLater()
                 self.app.processEvents()
+
+
+class PR7ReviewRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _sample_project(self, root: Path):
+        return RichTextReplacePublishTests._build_project(self, root)
+
+    def test_regex_unknown_group_and_markup_warning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "replace_err"
+            project, _, _, _, _ = self._sample_project(root)
+
+            # Matching case with unknown named group must raise ValueError (not IndexError)
+            with self.assertRaises(ValueError):
+                find_replace_matches(project, "天台", r"\g<missing>", use_regex=True)
+            # Zero-match case with unknown named group must also raise ValueError upfront
+            with self.assertRaises(ValueError):
+                find_replace_matches(project, "绝对不存在的词", r"\g<missing>", use_regex=True)
+            with self.assertRaises(ValueError):
+                find_replace_matches(project, "(天台)", r"\2", use_regex=True)
+
+            # Replacing inside markup triggers touches_markup flag
+            markup_matches = find_replace_matches(project, "ほし", "そら")
+            self.assertEqual(len(markup_matches), 1)
+            self.assertTrue(markup_matches[0].touches_markup)
+
+    def test_lazy_publish_refresh_hash_cache_unused_asset_warning_and_unresolved_vars(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cfg_path = base / "cfg.json"
+            root = base / "pub_proj"
+            fake_player = base / "player_bundle"
+            fake_player.mkdir()
+            project, _, _, _, unused_id = self._sample_project(root)
+
+            # Tamper ONLY the unused asset -> readiness warning, ready remains True
+            unused_asset = next(a for a in project["assets"] if a["id"] == unused_id)
+            (root / unused_asset["path"]).write_bytes(b"unused-tampered")
+            # Add an unresolved variable reference in narration
+            project["nodes"][1]["items"][1]["text"] += "{{未定义变量}}"
+
+            rep = analyze_publish_readiness(project, root, player_bundle=fake_player)
+            checks = {c.key: c for c in rep.checks}
+            self.assertEqual(checks["assets_sha256"].status, "warning")
+            self.assertEqual(checks["unresolved_vars"].status, "warning")
+            self.assertIn("未定义变量", checks["unresolved_vars"].detail)
+            self.assertTrue(rep.ready)
+
+            # SHA-256 cache prevents re-hashing unchanged files
+            cache: dict[tuple[str, int, int], str] = {}
+            _ = verify_assets(root, project, hash_cache=cache)
+            self.assertGreaterEqual(len(cache), 4)
+            with patch("hashlib.sha256", side_effect=AssertionError("should use cache")):
+                _ = verify_assets(root, project, hash_cache=cache)
+
+            # OSError during asset read reports 'unreadable' instead of crashing
+            with patch("pathlib.Path.open", side_effect=OSError("disk locked")):
+                err_issues = verify_assets(root, project)
+            self.assertTrue(all(i["issue"] == "unreadable" for i in err_issues))
+
+            # MakerWindow set_project must NOT run analyze_publish_readiness while on Story tab
+            window = MakerWindow(config_path=cfg_path)
+            try:
+                with patch(
+                    "galgame_maker.maker_publish.analyze_publish_readiness",
+                    wraps=analyze_publish_readiness,
+                ) as spy:
+                    window.set_project(root, project)
+                    self.assertEqual(spy.call_count, 0)
+                    window.tabs.setCurrentWidget(window.publish_panel)
+                    self.assertEqual(spy.call_count, 1)
+            finally:
+                window.dirty = False
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_ruby_validation_and_rich_legacy_save_offset_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cfg_path = base / "cfg.json"
+            root = base / "ruby_proj"
+            project, _, _, _, _ = self._sample_project(root)
+
+            window = MakerWindow(config_path=cfg_path)
+            try:
+                window.set_project(root, project)
+                window.select_node(project["nodes"][0]["id"])
+                window.items_list.setCurrentRow(2)
+                orig_text = project["nodes"][0]["items"][2]["text"]
+
+                with (
+                    patch.object(QInputDialog, "getText", return_value=("bad]reading", True)),
+                    patch.object(QMessageBox, "warning") as warn_spy,
+                ):
+                    window.item_inspector._insert_ruby_tag()
+                    self.assertEqual(warn_spy.call_count, 1)
+                self.assertEqual(project["nodes"][0]["items"][2]["text"], orig_text)
+            finally:
+                window.dirty = False
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+            game = compile_game(project, root)
+            engine = StoryEngine(game)
+            snap = engine.snapshot()
+            snap["page_start_offset"] = 9999  # stale out-of-range offset on rich/interpolated line
+            engine.restore(snap)
+            self.assertEqual(engine.page_start_offset, 0)
 
 
 if __name__ == "__main__":

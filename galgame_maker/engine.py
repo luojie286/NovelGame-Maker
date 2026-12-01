@@ -8,13 +8,14 @@ from typing import Any
 
 from .conditions import evaluate_condition, validate_condition
 from .effects import (
-    is_identity_camera,
+    apply_curtain_state,
     normalize_camera,
     normalize_curtain,
     normalize_filter,
     normalize_particle,
     normalize_reset_camera,
     normalize_wait,
+    resting_camera_state,
 )
 from .rich_text import (
     RichSpan,
@@ -36,6 +37,7 @@ class StoryEngine:
         game: dict[str, Any],
         start_node_id: str | None = None,
         initial_variables: dict[str, int | bool] | None = None,
+        initial_presentation: dict[str, Any] | None = None,
     ):
         self.game = game
         self.nodes = {node["id"]: node for node in game["nodes"]}
@@ -94,6 +96,45 @@ class StoryEngine:
             "line_item_id": None,
         }
         self.commands: list[dict[str, Any]] = []
+        if isinstance(initial_presentation, dict):
+            bg_id = initial_presentation.get("background_asset_id")
+            if isinstance(bg_id, str):
+                self.presentation["background_asset_id"] = bg_id
+            sprites = initial_presentation.get("sprites")
+            if isinstance(sprites, dict):
+                self.presentation["sprites"] = {
+                    slot: {
+                        "asset_id": sp["asset_id"],
+                        "placement": deepcopy(sp.get("placement")),
+                    }
+                    for slot, sp in sprites.items()
+                    if isinstance(sp, dict) and isinstance(sp.get("asset_id"), str)
+                }
+            bgm = initial_presentation.get("bgm")
+            if isinstance(bgm, dict) and isinstance(bgm.get("asset_id"), str):
+                seeded_bgm = {
+                    "asset_id": bgm["asset_id"],
+                    "loop": bool(bgm.get("loop", True)),
+                    "volume_pct": int(bgm.get("volume_pct", 100)),
+                }
+                self.presentation["bgm"] = seeded_bgm
+                self.commands.append({"type": "play_bgm", **seeded_bgm})
+            if isinstance(initial_presentation.get("curtain"), dict):
+                curt, _cmd = apply_curtain_state(None, initial_presentation["curtain"])
+                if curt is not None:
+                    self.presentation["curtain"] = curt
+            if isinstance(initial_presentation.get("camera"), dict):
+                cam = resting_camera_state(initial_presentation["camera"])
+                if cam is not None:
+                    self.presentation["camera"] = cam
+            if isinstance(initial_presentation.get("particle"), dict):
+                part = normalize_particle(initial_presentation["particle"])
+                if part["preset"] != "none":
+                    self.presentation["particle"] = part
+            if isinstance(initial_presentation.get("filter"), dict):
+                flt = normalize_filter(initial_presentation["filter"])
+                if flt["preset"] != "none":
+                    self.presentation["filter"] = flt
         self._run_items()
 
     def _run_items(self) -> None:
@@ -137,16 +178,18 @@ class StoryEngine:
                         "volume_pct": item.get("volume_pct", 100),
                     })
                 elif kind == "curtain":
-                    state = normalize_curtain(item)
-                    if state["action"] == "close":
-                        self.presentation["curtain"] = state
+                    next_curtain, cmd_payload = apply_curtain_state(
+                        self.presentation.get("curtain"), item
+                    )
+                    if next_curtain is not None:
+                        self.presentation["curtain"] = next_curtain
                     else:
                         self.presentation.pop("curtain", None)
-                    self.commands.append({"type": "curtain", **state})
+                    self.commands.append({"type": "curtain", **cmd_payload})
                 elif kind == "camera":
                     state = normalize_camera(item)
-                    resting = {**state, "shake_intensity": 0}
-                    if is_identity_camera(resting):
+                    resting = resting_camera_state(item)
+                    if resting is None:
                         self.presentation.pop("camera", None)
                     else:
                         self.presentation["camera"] = resting
@@ -360,9 +403,13 @@ class StoryEngine:
             values = snapshot["variables"]
             if set(values) != set(self.variables):
                 raise StoryError("save variables do not match the game")
-            text = self.render_plain_text(items[index]["text"], values)
+            raw_text = items[index]["text"]
+            text = self.render_plain_text(raw_text, values)
             if not valid_page_start(text, offset) or (text and offset >= len(text)) or (not text and offset != 0):
-                raise StoryError("save page offset is invalid")
+                if text != raw_text:
+                    offset = 0
+                else:
+                    raise StoryError("save page offset is invalid")
         else:
             if item_id is not None:
                 raise StoryError("save item_id must be null outside text")
@@ -396,7 +443,39 @@ class StoryEngine:
         self.variables_state = values.copy()
         self.choices = snapshot["choices"].copy()
         self.history = deepcopy(history)
-        self.presentation = deepcopy(presentation)
+        restored_pres = deepcopy(presentation)
+        for key in ("curtain", "camera", "particle", "filter"):
+            if key not in restored_pres or restored_pres[key] is None:
+                restored_pres.pop(key, None)
+                continue
+            raw_eff = restored_pres[key]
+            if not isinstance(raw_eff, dict):
+                raise StoryError(f"save presentation {key} must be an object")
+            if key == "curtain":
+                norm = normalize_curtain(raw_eff)
+                if norm["action"] == "close":
+                    restored_pres["curtain"] = norm
+                else:
+                    restored_pres.pop("curtain", None)
+            elif key == "camera":
+                norm = resting_camera_state(raw_eff)
+                if norm is not None:
+                    restored_pres["camera"] = norm
+                else:
+                    restored_pres.pop("camera", None)
+            elif key == "particle":
+                norm = normalize_particle(raw_eff)
+                if norm["preset"] != "none":
+                    restored_pres["particle"] = norm
+                else:
+                    restored_pres.pop("particle", None)
+            elif key == "filter":
+                norm = normalize_filter(raw_eff)
+                if norm["preset"] != "none":
+                    restored_pres["filter"] = norm
+                else:
+                    restored_pres.pop("filter", None)
+        self.presentation = restored_pres
         self.error = "NO_MATCHING_BRANCH" if phase == "stalled" and self.edges_by_source[node_id] else None
         self.commands = []
         if presentation["bgm"] is not None:

@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QRadialGradient, QTransform
 
 
 def resolve_sprite_character_id(
@@ -116,6 +116,58 @@ def apply_camera_transform(
             painter.scale(zoom, zoom)
         painter.translate(-cx, -cy)
     return params["vignette_pct"]
+
+
+def invert_camera_point(
+    pt: QPointF,
+    camera: dict[str, Any] | None,
+    *,
+    stage_w: float = 1920.0,
+    stage_h: float = 1080.0,
+) -> QPointF:
+    """Invert active camera transform so widget hit-testing maps cleanly to world coordinates."""
+    if not camera:
+        return pt
+    params = interpolate_camera(camera, anim_t=1.0)
+    zoom = max(0.5, min(2.5, params["zoom_pct"] / 100.0))
+    ox = params["offset_x"]
+    oy = params["offset_y"]
+    rot = params["rotation_deg"]
+    if (
+        abs(zoom - 1.0) <= 1e-4
+        and abs(ox) <= 1e-4
+        and abs(oy) <= 1e-4
+        and abs(rot) <= 1e-4
+    ):
+        return pt
+    cx, cy = stage_w / 2.0, stage_h / 2.0
+    transform = QTransform()
+    transform.translate(cx + ox, cy + oy)
+    if abs(rot) > 1e-4:
+        transform.rotate(rot)
+    if abs(zoom - 1.0) > 1e-4:
+        transform.scale(zoom, zoom)
+    transform.translate(-cx, -cy)
+    inv, ok = transform.inverted()
+    return inv.map(pt) if ok else pt
+
+
+def paint_dimmed_sprite(
+    painter: QPainter,
+    target_rect: QRectF,
+    image: QImage,
+    *,
+    dark_alpha: int = 96,
+) -> None:
+    """Paint a sprite darkened via SourceAtop without making its pixels semi-transparent."""
+    if image.isNull():
+        return
+    tinted = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    overlay_painter = QPainter(tinted)
+    overlay_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+    overlay_painter.fillRect(tinted.rect(), QColor(0, 0, 0, max(0, min(255, dark_alpha))))
+    overlay_painter.end()
+    painter.drawImage(target_rect, tinted)
 
 
 def paint_screen_filter(
