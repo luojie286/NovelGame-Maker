@@ -49,10 +49,28 @@ class Stage(QWidget):
         return self.images[asset_id]
 
     def paintEvent(self, event):
+        display = self.game.get("display") or {}
+        canvas_w = float(display.get("canvas_width", 1920) or 1920)
+        canvas_h = float(display.get("canvas_height", 1080) or 1080)
+        bg_raw = display.get("background_color", "#000000")
+        bg_color = (
+            QColor(bg_raw)
+            if isinstance(bg_raw, str) and QColor.isValidColorName(bg_raw)
+            else QColor("#000000")
+        )
+        if not bg_color.isValid():
+            bg_color = QColor("#000000")
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        scale = min(self.width() / 1920, self.height() / 1080)
-        painter.translate((self.width() - 1920 * scale) / 2, (self.height() - 1080 * scale) / 2)
+        outer_scale = min(self.width() / canvas_w, self.height() / canvas_h)
+        outer_ox = (self.width() - canvas_w * outer_scale) / 2.0
+        outer_oy = (self.height() - canvas_h * outer_scale) / 2.0
+        painter.fillRect(
+            QRectF(outer_ox, outer_oy, canvas_w * outer_scale, canvas_h * outer_scale),
+            bg_color,
+        )
+        scale = min((canvas_w * outer_scale) / 1920.0, (canvas_h * outer_scale) / 1080.0)
+        painter.translate((self.width() - 1920.0 * scale) / 2.0, (self.height() - 1080.0 * scale) / 2.0)
         painter.scale(scale, scale)
         background_id = self.presentation.get("background_asset_id")
         if background_id:
@@ -177,7 +195,8 @@ class PlayerWindow(QMainWindow):
         self.initial_variables = initial_variables
         self.autosave = autosave
         self.engine: StoryEngine | None = None
-        self.setWindowTitle(game["title"])
+        window_title = (game.get("display") or {}).get("window_title") or game["title"]
+        self.setWindowTitle(window_title)
         self.resize(1200, 720)
         self.assets = {asset["id"]: asset for asset in game["assets"]}
         self.characters = {character["id"]: character["name"] for character in game["characters"]}

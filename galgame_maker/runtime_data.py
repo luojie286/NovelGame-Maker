@@ -13,7 +13,7 @@ from typing import Any
 
 from .branch_check import BranchCheckCache, check_overlap
 from .conditions import ConditionError, validate_condition
-from .project import MUSIC_KINDS, validate_project
+from .project import MUSIC_KINDS, normalized_project_settings, validate_project
 
 
 class CompileError(ValueError):
@@ -231,6 +231,14 @@ def compile_game(
         ],
         "theme": theme,
     }
+    if "settings" in project:
+        settings = normalized_project_settings(project)
+        game["display"] = {
+            "window_title": settings["window_title"],
+            "canvas_width": settings["canvas_width"],
+            "canvas_height": settings["canvas_height"],
+            "background_color": settings["background_color"],
+        }
     compatibility = {
         key: game[key] for key in ("schema_version", "start_node_id", "edges", "variables")
     }

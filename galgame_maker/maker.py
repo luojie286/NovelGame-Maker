@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter,
-    QTabWidget, QVBoxLayout, QWidget,
+    QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .branch_check import BranchCheckCache, NodeCheckState, referenced_variable_ids
@@ -26,14 +28,25 @@ from .maker_characters import CharacterPanel
 from .maker_graph import InteractiveGraphView, StoryEdgeItem, StoryNodeItem
 from .maker_inspector import BatchScriptDialog, ItemPropertyInspector, QuickComposerBar
 from .maker_stage import LivePreviewWindow, LiveStagePreview
-from .maker_style import MAKER_STYLESHEET
+from .maker_style import MAKER_STYLESHEET, get_studio_stylesheet, repolish
 from .maker_text import TextPanel
 from .maker_theme import ThemePanel
 from .maker_versions import VersionPanel
+from .maker_welcome import WelcomeHubWidget
 from .player import PlayerWindow
-from .project import MUSIC_KINDS, create_project, load_project, resolve_asset_path, save_project
+from .project import (
+    CANVAS_PRESETS,
+    HEX_COLOR_PATTERN,
+    MUSIC_KINDS,
+    create_project,
+    load_project,
+    normalized_project_settings,
+    resolve_asset_path,
+    save_project,
+)
 from .runtime_data import compile_game
 from .script_composer import UndoHistory, apply_quick_script
+from .studio_config import load_studio_config, record_recent_project, save_studio_config
 
 ITEM_TYPE_LABELS = {
     "dialogue": "对话",
@@ -158,9 +171,143 @@ class BranchCheckWorker(QThread):
         self.batch_finished.emit(states, worker_cache.snapshot_pairs())
 
 
+class ProjectSettingsDialog(QDialog):
+    """Modal editor for project canvas resolution, metadata, and autosave settings."""
+
+    def __init__(self, project: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("项目设置")
+        self.resize(520, 440)
+        settings = normalized_project_settings(project)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.title_input = QLineEdit(project.get("title", ""))
+        form.addRow("作品标题 *", self.title_input)
+
+        self.resolution_combo = QComboBox()
+        current_dim = (int(settings["canvas_width"]), int(settings["canvas_height"]))
+        matched = False
+        for _, width, height, label in CANVAS_PRESETS:
+            self.resolution_combo.addItem(label, (width, height))
+            if (width, height) == current_dim:
+                self.resolution_combo.setCurrentIndex(self.resolution_combo.count() - 1)
+                matched = True
+        if not matched:
+            self.resolution_combo.insertItem(
+                0, f"{current_dim[0]} × {current_dim[1]} (自定义)", current_dim
+            )
+            self.resolution_combo.setCurrentIndex(0)
+        form.addRow("画布分辨率", self.resolution_combo)
+
+        self.author_input = QLineEdit(settings["author"])
+        self.author_input.setPlaceholderText("(可选)")
+        form.addRow("作者", self.author_input)
+
+        self.description_input = QTextEdit(settings["description"])
+        self.description_input.setMaximumHeight(82)
+        self.description_input.setPlaceholderText("(可选)")
+        form.addRow("描述", self.description_input)
+
+        self.window_title_input = QLineEdit(settings["window_title"])
+        self.window_title_input.setPlaceholderText("留空则使用作品标题")
+        form.addRow("窗口标题", self.window_title_input)
+
+        bg_row = QHBoxLayout()
+        self.bg_color_swatch = QPushButton()
+        self.bg_color_swatch.setFixedSize(26, 26)
+        self.bg_color_swatch.clicked.connect(self._pick_color)
+        bg_row.addWidget(self.bg_color_swatch)
+        self.bg_color_input = QLineEdit(settings["background_color"])
+        self.bg_color_input.setMaximumWidth(120)
+        self.bg_color_input.textChanged.connect(self._sync_swatch)
+        bg_row.addWidget(self.bg_color_input)
+        pick_btn = QPushButton("选择颜色")
+        pick_btn.clicked.connect(self._pick_color)
+        bg_row.addWidget(pick_btn)
+        bg_row.addStretch()
+        form.addRow("背景色", bg_row)
+        self._sync_swatch(settings["background_color"])
+
+        self.autosave_check = QCheckBox("启用定时自动保存")
+        self.autosave_check.setChecked(bool(settings["autosave_enabled"]))
+        form.addRow("自动保存", self.autosave_check)
+
+        self.autosave_interval_spin = QSpinBox()
+        self.autosave_interval_spin.setRange(10, 3600)
+        self.autosave_interval_spin.setSuffix(" 秒")
+        self.autosave_interval_spin.setValue(int(settings["autosave_interval_sec"]))
+        form.addRow("自动保存间隔", self.autosave_interval_spin)
+
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _sync_swatch(self, text: str) -> None:
+        cleaned = text.strip()
+        if HEX_COLOR_PATTERN.fullmatch(cleaned):
+            self.bg_color_swatch.setStyleSheet(
+                f"background-color: {cleaned.upper()}; border: 1px solid #98A2B3; border-radius: 5px;"
+            )
+
+    def _pick_color(self) -> None:
+        raw = self.bg_color_input.text().strip()
+        initial = QColor(raw) if QColor.isValidColorName(raw) else QColor("#000000")
+        chosen = QColorDialog.getColor(initial, self, "选择画布背景色")
+        if chosen.isValid():
+            self.bg_color_input.setText(chosen.name().upper())
+
+    def _on_accept(self) -> None:
+        if not self.title_input.text().strip():
+            QMessageBox.warning(self, "项目设置", "作品标题不能为空")
+            return
+        bg = self.bg_color_input.text().strip()
+        if not HEX_COLOR_PATTERN.fullmatch(bg):
+            QMessageBox.warning(self, "项目设置", "请输入 #RGB 或 #RRGGBB 格式的背景色")
+            return
+        self.accept()
+
+    def result_title_and_settings(self) -> tuple[str, dict]:
+        width, height = self.resolution_combo.currentData() or (1920, 1080)
+        return self.title_input.text().strip(), {
+            "canvas_width": int(width),
+            "canvas_height": int(height),
+            "author": self.author_input.text().strip(),
+            "description": self.description_input.toPlainText().strip(),
+            "window_title": self.window_title_input.text().strip(),
+            "background_color": self.bg_color_input.text().strip().upper(),
+            "autosave_enabled": self.autosave_check.isChecked(),
+            "autosave_interval_sec": int(self.autosave_interval_spin.value()),
+        }
+
+
 class MakerWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, config_path: Path | str | None = None):
         super().__init__()
+        self._config_path = config_path
+        self._persist_config = (
+            config_path is not None
+            or bool(os.environ.get("GALGAME_MAKER_CONFIG_PATH"))
+            or os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        )
+        self.studio_config = (
+            load_studio_config(config_path)
+            if self._persist_config
+            else {
+                "workspace_dir": None,
+                "recent_projects": [],
+                "studio_theme": "light",
+                "studio_mode": "standard",
+            }
+        )
+        self.studio_theme = self.studio_config.get("studio_theme", "light")
+
         self.root: Path | None = None
         self.project: dict | None = None
         self.editor: ProjectEditor | None = None
@@ -175,18 +322,33 @@ class MakerWindow(QMainWindow):
         self.branch_check_timer.setSingleShot(True)
         self.branch_check_timer.setInterval(300)
         self.branch_check_timer.timeout.connect(self._start_background_branch_check)
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.timeout.connect(self._perform_autosave)
         self.setWindowTitle("GalGame Maker")
         self.resize(1420, 900)
-        self.setStyleSheet(MAKER_STYLESHEET)
         self.live_preview_window = LivePreviewWindow(self)
         self.live_preview = self.live_preview_window.stage
         self.live_preview.sprite_selected.connect(self._on_stage_sprite_selected)
         self.live_preview.sprite_placement_changed.connect(self._on_stage_sprite_moved)
         self.live_preview.dialogue_activated.connect(self._on_stage_dialogue_activated)
         self._make_menu()
+
+        self.root_stack = QStackedWidget()
+        self.setCentralWidget(self.root_stack)
+
+        self.welcome_hub = WelcomeHubWidget(self.studio_config, parent=self)
+        self.welcome_hub.project_opened.connect(self.set_project)
+        self.welcome_hub.workspace_changed.connect(self._on_workspace_changed)
+        self.welcome_hub.theme_toggle_requested.connect(self.toggle_studio_theme)
+        self.root_stack.addWidget(self.welcome_hub)
+
+        self.workspace_widget = QWidget()
+        workspace_layout = QVBoxLayout(self.workspace_widget)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+
         tabs = QTabWidget()
-        self.setCentralWidget(tabs)
-        tabs.addTab(self._make_story_tab(), "剧情")
+        tabs.addTab(self._make_story_tab(), "剧本")
         self.asset_panel = AssetPanel(self)
         tabs.addTab(self.asset_panel, "素材")
         self.character_panel = CharacterPanel(self)
@@ -197,17 +359,117 @@ class MakerWindow(QMainWindow):
         tabs.addTab(self.theme_panel, "界面主题")
         self.version_panel = VersionPanel(self)
         tabs.addTab(self.version_panel, "版本管理")
+        tabs.tabBar().hide()
         self.tabs = tabs
+
+        self.studio_header = self._build_studio_header(tabs)
+        workspace_layout.addWidget(self.studio_header)
+        workspace_layout.addWidget(tabs, 1)
+        tabs.currentChanged.connect(self._sync_nav_pills)
+        self.root_stack.addWidget(self.workspace_widget)
+        self.root_stack.setCurrentWidget(self.welcome_hub)
+
+        self.autosave_status_label = QLabel("自动保存：未打开项目")
+        self.statusBar().addWidget(self.autosave_status_label)
         self.branch_status_label = QLabel("分支检查：未打开项目")
         self.statusBar().addPermanentWidget(self.branch_status_label)
+        self.apply_studio_theme(self.studio_theme, persist=False)
         self.update_title()
+
+    def _build_studio_header(self, tabs: QTabWidget) -> QFrame:
+        header = QFrame()
+        header.setProperty("studioHeader", True)
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(8)
+
+        self.home_nav_btn = QPushButton("< 首页")
+        self.home_nav_btn.setProperty("pill", True)
+        self.home_nav_btn.clicked.connect(self.return_to_home)
+        layout.addWidget(self.home_nav_btn)
+
+        self.header_project_label = QLabel("未打开项目")
+        self.header_project_label.setStyleSheet("font-weight: bold; font-size: 13px;")
+        layout.addWidget(self.header_project_label)
+        layout.addStretch(1)
+
+        self._nav_buttons: list[QPushButton] = []
+        for idx in range(tabs.count()):
+            btn = QPushButton(tabs.tabText(idx))
+            btn.setProperty("navPill", True)
+            btn.setProperty("active", idx == 0)
+            btn.clicked.connect(lambda _=False, target=idx: self.tabs.setCurrentIndex(target))
+            self._nav_buttons.append(btn)
+            layout.addWidget(btn)
+
+        layout.addStretch(1)
+
+        self.header_search_btn = QPushButton("🔍 搜索")
+        self.header_search_btn.setProperty("pill", True)
+        self.header_search_btn.setToolTip("快速检索项目内容 (Ctrl+F)")
+        self.header_search_btn.clicked.connect(self.focus_quick_search)
+        layout.addWidget(self.header_search_btn)
+
+        self.project_settings_btn = QPushButton("⚙ 项目设置")
+        self.project_settings_btn.setProperty("pill", True)
+        self.project_settings_btn.clicked.connect(self.open_project_settings)
+        layout.addWidget(self.project_settings_btn)
+
+        self.theme_toggle_btn = QPushButton("🌙 深色")
+        self.theme_toggle_btn.setProperty("pill", True)
+        self.theme_toggle_btn.setToolTip("切换浅色 / 深色工作室主题")
+        self.theme_toggle_btn.clicked.connect(self.toggle_studio_theme)
+        layout.addWidget(self.theme_toggle_btn)
+
+        self.header_run_btn = QPushButton("▶ 试玩")
+        self.header_run_btn.setProperty("primaryRun", True)
+        self.header_run_btn.setToolTip("从开场节点运行完整预览 (F5)")
+        self.header_run_btn.clicked.connect(self.preview)
+        layout.addWidget(self.header_run_btn)
+        return header
+
+    def _sync_nav_pills(self, current_index: int) -> None:
+        for idx, btn in enumerate(getattr(self, "_nav_buttons", [])):
+            btn.setProperty("active", idx == current_index)
+            repolish(btn)
+
+    def _save_studio_config(self) -> None:
+        if self._persist_config:
+            save_studio_config(self.studio_config, self._config_path)
+
+    def _on_workspace_changed(self, workspace_dir: str) -> None:
+        self.studio_config["workspace_dir"] = workspace_dir
+        self._save_studio_config()
+
+    def apply_studio_theme(self, theme: str, *, persist: bool = True) -> None:
+        normalized = "dark" if theme == "dark" else "light"
+        self.studio_theme = normalized
+        self.studio_config["studio_theme"] = normalized
+        stylesheet = get_studio_stylesheet(normalized)
+        self.setStyleSheet(stylesheet)
+        self.live_preview_window.setStyleSheet(stylesheet)
+        if hasattr(self, "graph"):
+            self.graph.dark = normalized == "dark"
+            self.graph.viewport().update()
+        if hasattr(self, "theme_toggle_btn"):
+            self.theme_toggle_btn.setText("☀ 浅色" if normalized == "dark" else "🌙 深色")
+        if hasattr(self, "welcome_hub"):
+            self.welcome_hub.set_theme_label(normalized)
+        self._sync_nav_pills(self.tabs.currentIndex() if hasattr(self, "tabs") else 0)
+        if persist:
+            self._save_studio_config()
+
+    def toggle_studio_theme(self) -> None:
+        self.apply_studio_theme("dark" if self.studio_theme != "dark" else "light")
 
     def _make_menu(self):
         file_menu = self.menuBar().addMenu("项目")
         for label, handler, shortcut in (
+            ("返回首页", self.return_to_home, None),
             ("新建", self.new_project, None),
             ("打开", self.open_project, None),
             ("保存", self.save, QKeySequence.StandardKey.Save),
+            ("项目设置", self.open_project_settings, None),
             ("创建版本快照", lambda: self.version_panel.create_snapshot(), None),
             ("实时画面预览窗口", self.open_live_preview, None),
             ("运行预览", self.preview, "F5"),
@@ -517,6 +779,7 @@ class MakerWindow(QMainWindow):
             self.editor.bump_version()
             self.dirty = True
             self.update_title()
+            self._configure_autosave()
             self.refresh_story(selected_node_id)
             if selected_row >= 0 and selected_row < self.items_list.count():
                 self.items_list.setCurrentRow(selected_row)
@@ -571,6 +834,8 @@ class MakerWindow(QMainWindow):
     def update_title(self):
         title = self.project["title"] if self.project else "未打开项目"
         self.setWindowTitle(f"GalGame Maker · {title}{' *' if self.dirty else ''}")
+        if hasattr(self, "header_project_label"):
+            self.header_project_label.setText(f"{title}{' *' if self.dirty else ''}")
 
     def mark_dirty(self):
         self.dirty = True
@@ -607,22 +872,67 @@ class MakerWindow(QMainWindow):
     def new_project(self):
         if not self._change_project():
             return
-        root = QFileDialog.getExistingDirectory(self, "选择新项目文件夹的上级目录")
-        if not root:
+        self.welcome_hub.start_wizard()
+        self.root_stack.setCurrentWidget(self.welcome_hub)
+
+    def return_to_home(self):
+        if not self._change_project():
             return
-        title, accepted = QInputDialog.getText(self, "新建项目", "作品标题")
-        if not accepted or not title.strip():
+        self.welcome_hub.refresh_projects(self.studio_config)
+        self.welcome_hub.show_home()
+        self.root_stack.setCurrentWidget(self.welcome_hub)
+
+    def open_project_settings(self):
+        if not self.require_project():
             return
-        folder, accepted = QInputDialog.getText(self, "新建项目", "项目文件夹名称", text=title)
-        if not accepted or not folder.strip() or folder in {".", ".."} or Path(folder).name != folder:
+        dialog = ProjectSettingsDialog(self.project, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        new_title, new_settings = dialog.result_title_and_settings()
+        self.project["title"] = new_title
+        self.project["settings"] = new_settings
+        self.mark_dirty()
+        self._configure_autosave()
+        self.update_live_preview()
+        if self._persist_config and self.root is not None:
+            record_recent_project(self.studio_config, self.root, new_title)
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
+
+    def _configure_autosave(self):
+        if self.project is None:
+            self.autosave_timer.stop()
+            self.autosave_status_label.setText("自动保存：未打开项目")
+            return
+        settings = normalized_project_settings(self.project)
+        if settings["autosave_enabled"]:
+            interval_ms = max(10, int(settings["autosave_interval_sec"])) * 1000
+            self.autosave_timer.start(interval_ms)
+            self.autosave_status_label.setText("自动保存已开启")
+        else:
+            self.autosave_timer.stop()
+            self.autosave_status_label.setText("自动保存已关闭")
+
+    def _perform_autosave(self) -> bool:
+        if self.project is None or self.root is None or not self.dirty:
+            return False
         try:
-            project_root = Path(root) / folder
-            project = create_project(project_root, title.strip())
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "创建失败", str(error))
-            return
-        self.set_project(project_root, project)
+            save_project(
+                self.root,
+                self.project,
+                record_version=True,
+                version_label="自动保存",
+                skip_if_unchanged=True,
+            )
+        except (OSError, ValueError):
+            self.autosave_status_label.setText("自动保存失败")
+            return False
+        self.dirty = False
+        self.update_title()
+        self.version_panel.refresh()
+        stamp = datetime.now().strftime("%H:%M")
+        self.autosave_status_label.setText(f"自动保存已开启 · 已于 {stamp} 保存")
+        return True
 
     def open_project(self):
         if not self._change_project():
@@ -662,6 +972,12 @@ class MakerWindow(QMainWindow):
         self.text_panel.refresh()
         self.theme_panel.load_part()
         self.version_panel.refresh()
+        self.root_stack.setCurrentWidget(self.workspace_widget)
+        self._configure_autosave()
+        if self._persist_config:
+            record_recent_project(self.studio_config, root, project["title"])
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
         self.schedule_branch_check()
 
     def _stop_branch_worker(self):
@@ -769,6 +1085,10 @@ class MakerWindow(QMainWindow):
         self.dirty = False
         self.update_title()
         self.version_panel.refresh()
+        if self._persist_config and self.root is not None and self.project is not None:
+            record_recent_project(self.studio_config, self.root, self.project["title"])
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
         return True
 
     def current_node(self) -> dict | None:
@@ -2138,6 +2458,7 @@ class MakerWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._change_project():
+            self.autosave_timer.stop()
             self._stop_branch_worker()
             if self.editor is not None:
                 self.editor.close()

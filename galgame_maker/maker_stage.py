@@ -56,6 +56,7 @@ class LiveStagePreview(QWidget):
         self.choices: list[str] = []
         self.status_hint: str = "选择节点或演出条目即可实时预览画面"
         self.selected_slot: str | None = None
+        self.canvas_bg_color: QColor | None = None
 
         self._sprite_rects: dict[str, QRectF] = {}
         self._dragging_slot: str | None = None
@@ -107,6 +108,13 @@ class LiveStagePreview(QWidget):
         self.root = root
         self.assets = {a["id"]: a for a in project["assets"]} if project else {}
         self.theme = (project or {}).get("theme") or {}
+        settings = (project or {}).get("settings") or {}
+        bg_raw = settings.get("background_color")
+        if isinstance(bg_raw, str) and QColor.isValidColorName(bg_raw):
+            bg_color = QColor(bg_raw)
+            self.canvas_bg_color = bg_color if bg_color.isValid() else None
+        else:
+            self.canvas_bg_color = None
         self.background_id = background_id
         self.sprites = sprites
         if self.selected_slot not in self.sprites:
@@ -261,7 +269,7 @@ class LiveStagePreview(QWidget):
         painter.save()
         painter.translate(ox, oy)
         painter.scale(scale, scale)
-        painter.fillRect(QRectF(0, 0, STAGE_WIDTH, STAGE_HEIGHT), QColor("#1A1F2B"))
+        painter.fillRect(QRectF(0, 0, STAGE_WIDTH, STAGE_HEIGHT), self.canvas_bg_color or QColor("#1A1F2B"))
 
         # 1. Background
         if self.background_id:

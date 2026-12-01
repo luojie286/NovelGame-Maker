@@ -16,16 +16,43 @@ PROJECT_VERSION = 1
 MUSIC_KINDS = ("bgm", "song")
 ASSET_KINDS = {"image", "text", "sfx", "voice", "video", *MUSIC_KINDS}
 SPRITE_DIMENSIONS = {"expression": "神态", "outfit": "服装", "action": "动作"}
+CANVAS_PRESETS = (
+    ("1920x1080", 1920, 1080, "1920 × 1080 (Full HD)"),
+    ("1280x720", 1280, 720, "1280 × 720 (HD)"),
+    ("2560x1440", 2560, 1440, "2560 × 1440 (2K)"),
+    ("1080x1920", 1080, 1920, "1080 × 1920 (竖屏)"),
+)
+DEFAULT_PROJECT_SETTINGS = {
+    "canvas_width": 1920,
+    "canvas_height": 1080,
+    "author": "",
+    "description": "",
+    "window_title": "",
+    "background_color": "#000000",
+    "autosave_enabled": True,
+    "autosave_interval_sec": 60,
+}
 ROOT_REQUIRED = {
     "schema_version", "project_id", "title", "start_node_id",
     "nodes", "edges", "variables", "assets", "characters",
 }
-ROOT_OPTIONAL = {"theme", "relationships", "documents", "excerpts", "editor"}
+ROOT_OPTIONAL = {"theme", "relationships", "documents", "excerpts", "editor", "settings"}
 ENTITY_COLLECTIONS = (
     "nodes", "edges", "variables", "assets", "characters",
     "relationships", "documents", "excerpts",
 )
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+HEX_COLOR_PATTERN = re.compile(r"#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})\Z")
+
+
+def normalized_project_settings(project: dict[str, Any] | None) -> dict[str, Any]:
+    """Return project settings merged over defaults."""
+    merged = dict(DEFAULT_PROJECT_SETTINGS)
+    if project and isinstance(project.get("settings"), dict):
+        for key, value in project["settings"].items():
+            if key in merged:
+                merged[key] = value
+    return merged
 
 
 class ProjectFormatError(ValueError):
@@ -141,6 +168,36 @@ def validate_project(data: Any, directory: Path | str) -> None:
             ):
                 raise ProjectFormatError(f"{location}.sprite_variant is invalid")
 
+    if "settings" in data:
+        settings = data["settings"]
+        if not isinstance(settings, dict):
+            raise ProjectFormatError("settings must be an object")
+        unknown_settings = set(settings) - set(DEFAULT_PROJECT_SETTINGS)
+        if unknown_settings:
+            raise ProjectFormatError(f"unknown settings field: {sorted(unknown_settings)[0]}")
+        for dim in ("canvas_width", "canvas_height"):
+            if dim in settings:
+                val = settings[dim]
+                if type(val) is not int or not 320 <= val <= 7680:
+                    raise ProjectFormatError(
+                        f"settings.{dim} must be an integer between 320 and 7680"
+                    )
+        for text_key in ("author", "description", "window_title"):
+            if text_key in settings and not isinstance(settings[text_key], str):
+                raise ProjectFormatError(f"settings.{text_key} must be a string")
+        if "background_color" in settings:
+            color = settings["background_color"]
+            if not isinstance(color, str) or not HEX_COLOR_PATTERN.fullmatch(color):
+                raise ProjectFormatError("settings.background_color must be a hex color")
+        if "autosave_enabled" in settings and type(settings["autosave_enabled"]) is not bool:
+            raise ProjectFormatError("settings.autosave_enabled must be a boolean")
+        if "autosave_interval_sec" in settings:
+            interval = settings["autosave_interval_sec"]
+            if type(interval) is not int or not 10 <= interval <= 3600:
+                raise ProjectFormatError(
+                    "settings.autosave_interval_sec must be an integer between 10 and 3600"
+                )
+
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,11 +218,16 @@ def _atomic_json(path: Path, data: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def create_project(directory: Path | str, title: str) -> dict[str, Any]:
+def create_project(
+    directory: Path | str,
+    title: str,
+    *,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     root = Path(directory)
     if root.exists() and any(root.iterdir()):
         raise FileExistsError(f"project directory is not empty: {root}")
-    data = {
+    data: dict[str, Any] = {
         "schema_version": PROJECT_VERSION,
         "project_id": new_id(),
         "title": title,
@@ -176,6 +238,8 @@ def create_project(directory: Path | str, title: str) -> dict[str, Any]:
         "assets": [],
         "characters": [],
     }
+    if settings is not None:
+        data["settings"] = dict(settings)
     validate_project(data, root)
     root.mkdir(parents=True, exist_ok=True)
     (root / "assets").mkdir(exist_ok=True)
