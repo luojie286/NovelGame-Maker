@@ -10,6 +10,7 @@ Creators can:
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -132,11 +133,17 @@ class LiveStagePreview(QWidget):
         oy = (self.height() - canvas_h * scale) / 2.0
         return scale, ox, oy
 
-    def widget_to_stage(self, pos: QPointF) -> QPointF:
+    def _widget_to_canvas(self, pos: QPointF) -> QPointF:
         scale, ox, oy = self._stage_transform()
-        stage_pt = QPointF((pos.x() - ox) / scale, (pos.y() - oy) / scale)
+        return QPointF((pos.x() - ox) / scale, (pos.y() - oy) / scale)
+
+    def widget_to_stage(self, pos: QPointF) -> QPointF:
+        canvas_w, canvas_h = self.canvas_dimensions()
         return invert_camera_point(
-            stage_pt, self.camera, stage_w=STAGE_WIDTH, stage_h=STAGE_HEIGHT
+            self._widget_to_canvas(pos),
+            self.camera,
+            stage_w=canvas_w,
+            stage_h=canvas_h,
         )
 
     def _load_image(self, asset_id: str) -> QImage:
@@ -220,6 +227,7 @@ class LiveStagePreview(QWidget):
             if self._replay_elapsed_ms >= self._replay_duration_ms:
                 self._replay_kind = None
                 self._replay_item = None
+                self._replay_from_camera = None
                 self._replay_elapsed_ms = 0
                 self._replay_duration_ms = 0
                 self._sync_anim_timer()
@@ -229,6 +237,7 @@ class LiveStagePreview(QWidget):
         """Animate the selected cinematic performance block directly inside the preview stage."""
         kind = item.get("type")
         self._replay_elapsed_ms = 0
+        self._replay_from_camera = deepcopy(self.camera)
         if kind == "curtain":
             norm = normalize_curtain(item)
             self._replay_kind = "curtain"
@@ -382,8 +391,8 @@ class LiveStagePreview(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if self.interactive and event.button() == Qt.MouseButton.LeftButton:
-            stage_pos = self.widget_to_stage(event.position())
-            if self._dialogue_box_rect().contains(stage_pos):
+            canvas_pos = self._widget_to_canvas(event.position())
+            if self._dialogue_box_rect().contains(canvas_pos):
                 self.dialogue_activated.emit()
                 return
         super().mouseDoubleClickEvent(event)
@@ -442,12 +451,13 @@ class LiveStagePreview(QWidget):
                 else:
                     curtain_progress = t * 2.0 if t < 0.5 else 2.0 - t * 2.0
             elif self._replay_kind == "camera":
+                prev_camera = self._replay_from_camera
                 active_camera = self._replay_item
                 cam_t = t
                 shake_intensity = float(self._replay_item.get("shake_intensity", 0))
                 shake_phase = t if shake_intensity > 0 else 0.0
             elif self._replay_kind == "reset_camera":
-                prev_camera = self.camera
+                prev_camera = self._replay_from_camera
                 active_camera = None
                 cam_t = t
 
@@ -460,8 +470,8 @@ class LiveStagePreview(QWidget):
             anim_t=cam_t,
             shake_intensity=shake_intensity,
             shake_phase=shake_phase,
-            stage_w=STAGE_WIDTH,
-            stage_h=STAGE_HEIGHT,
+            stage_w=canvas_w,
+            stage_h=canvas_h,
         )
         if self.background_id:
             image = self._load_image(self.background_id)
