@@ -1029,6 +1029,9 @@ class MakerWindow(QMainWindow):
             self.editor.close()
             self.editor = None
         self.asset_panel.stop_media()
+        self.inline_audio_player.stop()
+        if not self.inline_audio_player.source().isEmpty():
+            self.inline_audio_player.setSource(QUrl())
         preview_win = getattr(self, "preview_window", None)
         if preview_win is not None:
             preview_win.close()
@@ -1037,6 +1040,7 @@ class MakerWindow(QMainWindow):
         self.live_preview.clear_cache()
         self.embedded_preview.clear_cache()
         self.item_inspector.clear_cache()
+        self.block_delegate.clear_cache()
         self.debug_var_overrides.clear()
         self.stage_debugger.clear_variable_overrides()
         self.stage_debugger.clear()
@@ -1802,6 +1806,7 @@ class MakerWindow(QMainWindow):
             initial_variables=state.variables,
             auto_start=True,
             autosave=False,
+            allow_manual_save=False,
             initial_presentation=initial_pres,
         )
         self.preview_window.show()
@@ -2101,6 +2106,7 @@ class MakerWindow(QMainWindow):
             if row.data(Qt.ItemDataRole.UserRole) == edge["id"]:
                 self.edges_list.setCurrentItem(row)
                 break
+        self.update_live_preview()
 
     def connect_nodes(self):
         source = self.current_node()
@@ -3024,6 +3030,34 @@ class MakerWindow(QMainWindow):
                 box.setChecked(bool(default_val))
                 form.addRow(f"变量 {var['name']}", box)
                 var_widgets[var["id"]] = ("bool", box)
+
+        def _refresh_var_defaults() -> None:
+            nid = node_box.currentData()
+            st = (
+                resolve_stage_state(
+                    self.project,
+                    nid,
+                    limit=0,
+                    inherit_prior=inherit,
+                    var_overrides=self.debug_var_overrides,
+                )
+                if nid
+                else None
+            )
+            for var in self.project["variables"]:
+                vid = var["id"]
+                val = (
+                    st.variables.get(vid, var["initial_value"])
+                    if st is not None
+                    else self.debug_var_overrides.get(vid, var["initial_value"])
+                )
+                kind, widget = var_widgets[vid]
+                if kind == "int":
+                    widget.setValue(int(val))
+                else:
+                    widget.setChecked(bool(val))
+
+        node_box.currentIndexChanged.connect(lambda _idx: _refresh_var_defaults())
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -3059,6 +3093,7 @@ class MakerWindow(QMainWindow):
             initial_variables=test_vars,
             auto_start=True,
             autosave=False,
+            allow_manual_save=False,
             initial_presentation=initial_pres,
         )
         self.preview_window.show()
