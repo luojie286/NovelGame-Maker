@@ -29,6 +29,7 @@ class StoryEngine:
         game: dict[str, Any],
         start_node_id: str | None = None,
         initial_variables: dict[str, int | bool] | None = None,
+        initial_presentation: dict[str, Any] | None = None,
     ):
         self.game = game
         self.nodes = {node["id"]: node for node in game["nodes"]}
@@ -87,6 +88,29 @@ class StoryEngine:
             "line_item_id": None,
         }
         self.commands: list[dict[str, Any]] = []
+        if isinstance(initial_presentation, dict):
+            bg_id = initial_presentation.get("background_asset_id")
+            if isinstance(bg_id, str):
+                self.presentation["background_asset_id"] = bg_id
+            sprites = initial_presentation.get("sprites")
+            if isinstance(sprites, dict):
+                self.presentation["sprites"] = {
+                    slot: {
+                        "asset_id": sp["asset_id"],
+                        "placement": deepcopy(sp.get("placement")),
+                    }
+                    for slot, sp in sprites.items()
+                    if isinstance(sp, dict) and isinstance(sp.get("asset_id"), str)
+                }
+            bgm = initial_presentation.get("bgm")
+            if isinstance(bgm, dict) and isinstance(bgm.get("asset_id"), str):
+                seeded_bgm = {
+                    "asset_id": bgm["asset_id"],
+                    "loop": bool(bgm.get("loop", True)),
+                    "volume_pct": int(bgm.get("volume_pct", 100)),
+                }
+                self.presentation["bgm"] = seeded_bgm
+                self.commands.append({"type": "play_bgm", **seeded_bgm})
         self._run_items()
 
     def _run_items(self) -> None:

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+
+from .conditions import evaluate_condition
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
@@ -43,6 +45,8 @@ class StateSource:
     node_name: str
     item_index: int  # 1-based OP block index within node (0 for edge variable effects)
     item_id: str
+    source_kind: str = "item"  # "item" | "edge"
+    edge_id: str | None = None
 
 
 @dataclass
@@ -69,28 +73,69 @@ class ResolvedStageState:
     particle: dict[str, Any] | None = None
     screen_filter: dict[str, Any] | None = None
     last_item: dict[str, Any] | None = None
+    path_is_representative: bool = False
+    path_is_disconnected: bool = False
+    path_warnings: list[str] = field(default_factory=list)
 
 
-def find_ancestor_path(project: dict[str, Any], target_node_id: str) -> list[str]:
-    """Return a representative path ending at ``target_node_id`` from ``start_node_id`` or upstream."""
+def _references_choice(tree: dict[str, Any] | None) -> bool:
+    if not isinstance(tree, dict):
+        return False
+    op = tree.get("op")
+    if op == "not":
+        return _references_choice(tree.get("arg"))
+    if op in {"and", "or"}:
+        return any(_references_choice(child) for child in tree.get("args", []))
+    return tree.get("kind") == "choice"
+
+
+def _edge_condition_matches(
+    edge: dict[str, Any],
+    variables: dict[str, int | bool],
+) -> bool | None:
+    """Return True/False for non-choice edge conditions, or None if choice-dependent."""
+    cond = edge.get("condition")
+    if cond is None:
+        return True
+    if _references_choice(cond):
+        return None
+    try:
+        return bool(evaluate_condition(cond, variables, None))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _find_ancestor_path_with_meta(
+    project: dict[str, Any],
+    target_node_id: str,
+    *,
+    variables_hint: dict[str, int | bool] | None = None,
+) -> tuple[list[str], bool]:
+    """Return ``(path, is_disconnected)`` ending at ``target_node_id``."""
     nodes = project.get("nodes", [])
     nodes_by_id = {n["id"]: n for n in nodes}
     if target_node_id not in nodes_by_id:
-        return []
+        return [], True
 
-    outgoing: dict[str, list[str]] = defaultdict(list)
+    eval_vars = (
+        dict(variables_hint)
+        if variables_hint is not None
+        else {v["id"]: v["initial_value"] for v in project.get("variables", [])}
+    )
+
+    outgoing: dict[str, list[dict[str, Any]]] = defaultdict(list)
     incoming: dict[str, list[str]] = defaultdict(list)
     for edge in project.get("edges", []):
         src = edge.get("from_node_id")
         dst = edge.get("to_node_id")
         if src in nodes_by_id and dst in nodes_by_id:
-            outgoing[src].append(dst)
+            outgoing[src].append(edge)
             incoming[dst].append(src)
 
     start_id = project.get("start_node_id")
     if start_id in nodes_by_id:
         if start_id == target_node_id:
-            return [target_node_id]
+            return [target_node_id], False
         queue: deque[str] = deque([start_id])
         parent: dict[str, str | None] = {start_id: None}
         while queue:
@@ -102,8 +147,14 @@ def find_ancestor_path(project: dict[str, Any], target_node_id: str) -> list[str
                     path.append(cursor)
                     cursor = parent[cursor]
                 path.reverse()
-                return path
-            for nxt in outgoing.get(curr, ()):
+                return path, False
+            # Prefer unconditioned or condition-matching edges first in BFS order.
+            ordered_edges = sorted(
+                outgoing.get(curr, ()),
+                key=lambda e: 0 if _edge_condition_matches(e, eval_vars) is True else (1 if _edge_condition_matches(e, eval_vars) is None else 2),
+            )
+            for edge in ordered_edges:
+                nxt = edge.get("to_node_id")
                 if nxt not in parent:
                     parent[nxt] = curr
                     queue.append(nxt)
@@ -120,7 +171,13 @@ def find_ancestor_path(project: dict[str, Any], target_node_id: str) -> list[str
         chain.append(prev)
         curr = prev
     chain.reverse()
-    return chain
+    return chain, True
+
+
+def find_ancestor_path(project: dict[str, Any], target_node_id: str) -> list[str]:
+    """Return a representative path ending at ``target_node_id`` from ``start_node_id`` or upstream."""
+    path, _disconnected = _find_ancestor_path_with_meta(project, target_node_id)
+    return path
 
 
 def resolve_stage_state(
@@ -143,15 +200,36 @@ def resolve_stage_state(
     total_items = len(target_node.get("items", []))
     clamped_limit = total_items if limit is None else max(0, min(total_items, int(limit)))
 
-    path = find_ancestor_path(project, node_id) if inherit_prior else [node_id]
+    vars_hint: dict[str, int | bool] = {vid: v["initial_value"] for vid, v in vars_by_id.items()}
+    if var_overrides:
+        for vid, val in var_overrides.items():
+            if vid in vars_by_id:
+                expected = int if vars_by_id[vid]["type"] == "int" else bool
+                if type(val) is expected:
+                    vars_hint[vid] = val
+
+    if inherit_prior:
+        path, path_is_disconnected = _find_ancestor_path_with_meta(
+            project, node_id, variables_hint=vars_hint
+        )
+    else:
+        path, path_is_disconnected = [node_id], False
     if not path:
         path = [node_id]
 
-    edges_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    edges_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    outgoing_counts: dict[str, int] = defaultdict(int)
     for edge in project.get("edges", []):
-        pair = (edge.get("from_node_id", ""), edge.get("to_node_id", ""))
-        if pair not in edges_by_pair:
-            edges_by_pair[pair] = edge
+        src = edge.get("from_node_id", "")
+        dst = edge.get("to_node_id", "")
+        if src in nodes_by_id and dst in nodes_by_id:
+            edges_by_pair[(src, dst)].append(edge)
+            outgoing_counts[src] += 1
+
+    path_is_representative = False
+    path_warnings: list[str] = []
+    if path_is_disconnected:
+        path_warnings.append("当前节点无法从开场节点连通，已按局部逆向回溯路径推演")
 
     variables_state: dict[str, int | bool] = {
         vid: v["initial_value"] for vid, v in vars_by_id.items()
@@ -323,7 +401,33 @@ def resolve_stage_state(
                 dialogue_text = item.get("text", "")
 
         if not is_target and path_idx + 1 < len(path):
-            edge = edges_by_pair.get((cur_id, path[path_idx + 1]))
+            next_id = path[path_idx + 1]
+            next_name = nodes_by_id[next_id]["name"]
+            candidates = edges_by_pair.get((cur_id, next_id), [])
+            if outgoing_counts.get(cur_id, 0) > 1 or len(candidates) > 1:
+                path_is_representative = True
+            if len(candidates) > 1:
+                path_warnings.append(
+                    f"路径 {cur_node['name']} → {next_name} 存在 {len(candidates)} 条并行连接"
+                )
+            eval_vars = {**variables_state, **(var_overrides or {})}
+            edge: dict[str, Any] | None = None
+            for cand in candidates:
+                if _edge_condition_matches(cand, eval_vars) is True:
+                    edge = cand
+                    break
+            if edge is None and candidates:
+                edge = candidates[0]
+                path_is_representative = True
+                cond = edge.get("condition")
+                if _references_choice(cond):
+                    path_warnings.append(
+                        f"路径 {cur_node['name']} → {next_name} 依赖分支选项，按代表路径推演"
+                    )
+                else:
+                    path_warnings.append(
+                        f"路径 {cur_node['name']} → {next_name} 条件在当前变量下未满足，按代表路径近似"
+                    )
             if edge is not None:
                 for eff in edge.get("effects", []):
                     vid = eff.get("variable_id")
@@ -351,6 +455,8 @@ def resolve_stage_state(
                         node_name=cur_node["name"],
                         item_index=0,
                         item_id=edge["id"],
+                        source_kind="edge",
+                        edge_id=edge["id"],
                     )
 
     if var_overrides:
@@ -396,6 +502,9 @@ def resolve_stage_state(
         particle=particle,
         screen_filter=screen_filter,
         last_item=last_item,
+        path_is_representative=path_is_representative,
+        path_is_disconnected=path_is_disconnected,
+        path_warnings=path_warnings,
     )
 
 
@@ -471,6 +580,7 @@ class StageDebuggerPanel(QWidget):
 
     op_scrubbed = Signal(int)
     source_activated = Signal(str, str)
+    edge_source_activated = Signal(str, str)
     variable_override_changed = Signal(dict)
     playtest_with_overrides_requested = Signal(dict)
 
@@ -619,8 +729,15 @@ class StageDebuggerPanel(QWidget):
 
     def _on_source_double_clicked(self, item: QListWidgetItem) -> None:
         payload = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(payload, tuple) and len(payload) == 2:
-            self.source_activated.emit(payload[0], payload[1])
+        if isinstance(payload, tuple):
+            if len(payload) == 3:
+                kind, node_id, target_id = payload
+                if kind == "edge":
+                    self.edge_source_activated.emit(node_id, target_id)
+                else:
+                    self.source_activated.emit(node_id, target_id)
+            elif len(payload) == 2:
+                self.source_activated.emit(payload[0], payload[1])
 
     def clear(self) -> None:
         self._loading = True
@@ -703,6 +820,12 @@ class StageDebuggerPanel(QWidget):
                 overview_lines.append(
                     f"滤镜：{format_performance_summary({'type': 'filter', **state.screen_filter})}"
                 )
+            if state.path_is_disconnected:
+                overview_lines.append("路径性质：未连通节点（回溯路径）")
+            elif state.path_is_representative:
+                overview_lines.append("路径性质：代表路径（分支/多边近似）")
+            if state.path_warnings:
+                overview_lines.append("推演提示：" + "；".join(state.path_warnings))
             if branch_status_text:
                 overview_lines.append(f"分支检查：{branch_status_text}")
             self.overview_text.setPlainText("\n".join(overview_lines))
@@ -782,7 +905,10 @@ class StageDebuggerPanel(QWidget):
                 row = QListWidgetItem(
                     f"{src.label}：{src.value_summary}  ←  [{src.node_name}] {op_str}"
                 )
-                row.setData(Qt.ItemDataRole.UserRole, (src.node_id, src.item_id))
+                row.setData(
+                    Qt.ItemDataRole.UserRole,
+                    (src.source_kind, src.node_id, src.edge_id or src.item_id),
+                )
                 self.sources_list.addItem(row)
             if self.sources_list.count() == 0:
                 empty_src = QListWidgetItem("当前位置暂无从前文或本节点继承的舞台状态")

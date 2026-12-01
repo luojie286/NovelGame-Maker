@@ -286,6 +286,8 @@ def create_version(
     label: str = "",
     auto: bool = False,
     skip_if_unchanged: bool = False,
+    max_auto_versions: int | None = None,
+    verify_existing_blobs: bool = True,
 ) -> VersionRecord:
     """Persist a validated project snapshot and deduplicated asset blobs.
 
@@ -306,6 +308,7 @@ def create_version(
     ):
         return records[-1]
 
+    empty_sha = hashlib.sha256(b"").hexdigest()
     # Archive every referenced asset into content-addressed .versions/objects/
     asset_hashes: list[str] = []
     seen_hashes: set[str] = set()
@@ -316,8 +319,13 @@ def create_version(
             asset_hashes.append(sha)
         blob = _object_path(root, sha)
         if blob.is_file():
-            # Verify existing blob matches expected hash; re-copy if corrupted.
-            if _sha256_file(blob) == sha:
+            if not verify_existing_blobs:
+                try:
+                    if blob.stat().st_size > 0 or sha == empty_sha:
+                        continue
+                except OSError:
+                    pass
+            elif _sha256_file(blob) == sha:
                 continue
         live_path = resolve_asset_path(root, asset["path"])
         if not live_path.is_file():
@@ -349,7 +357,37 @@ def create_version(
         stats=_project_stats(data),
     )
     records.append(record)
+    pruned_ids: list[str] = []
+    if auto and max_auto_versions is not None and max_auto_versions > 0:
+        auto_indices = [idx for idx, entry in enumerate(records) if entry.auto]
+        excess = len(auto_indices) - max_auto_versions
+        if excess > 0:
+            drop_indices = set(auto_indices[:excess])
+            pruned_ids = [records[idx].version_id for idx in drop_indices]
+            records = [entry for idx, entry in enumerate(records) if idx not in drop_indices]
     _write_index(root, records)
+    if pruned_ids:
+        for vid in pruned_ids:
+            _snapshot_path(root, vid).unlink(missing_ok=True)
+        referenced_hashes: set[str] = set()
+        for entry in records:
+            referenced_hashes.update(entry.asset_hashes)
+        objects_root = _versions_root(root) / "objects"
+        if objects_root.is_dir():
+            for bucket in list(objects_root.iterdir()):
+                if not bucket.is_dir():
+                    continue
+                for blob in list(bucket.iterdir()):
+                    if blob.is_file() and blob.name not in referenced_hashes:
+                        try:
+                            blob.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                try:
+                    if not any(bucket.iterdir()):
+                        bucket.rmdir()
+                except OSError:
+                    pass
     return record
 
 

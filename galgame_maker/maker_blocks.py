@@ -629,7 +629,9 @@ class ScriptBlockListWidget(QListWidget):
 
     def event(self, e: QEvent) -> bool:
         if e.type() == QEvent.Type.KeyPress:
-            if e.key() == Qt.Key.Key_Tab and not (e.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            if e.key() == Qt.Key.Key_Tab and not (
+                e.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            ):
                 self.tab_palette_requested.emit()
                 e.accept()
                 return True

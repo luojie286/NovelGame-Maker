@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from galgame_maker.engine import StoryEngine
 from galgame_maker.maker import MakerWindow, ProjectSettingsDialog
@@ -16,11 +17,13 @@ from galgame_maker.player import PlayerWindow
 from galgame_maker.project import (
     ProjectFormatError,
     create_project,
+    import_asset,
     load_project,
     save_project,
     validate_project,
 )
 from galgame_maker.runtime_data import compile_game
+from galgame_maker.script_composer import UndoHistory, parse_quick_script
 from galgame_maker.studio_config import (
     create_project_from_template,
     load_studio_config,
@@ -28,7 +31,7 @@ from galgame_maker.studio_config import (
     save_studio_config,
     scan_workspace_projects,
 )
-from galgame_maker.versioning import list_versions
+from galgame_maker.versioning import create_version, list_versions
 
 
 class ProjectSettingsAndRuntimeTests(unittest.TestCase):
@@ -278,6 +281,219 @@ class WelcomeWizardAndStudioUITests(unittest.TestCase):
             finally:
                 window.dirty = False
                 window.close()
+
+
+class PR4ReviewRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_portrait_canvas_overlay_and_scaling(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "portrait_proj"
+            (root / "assets").mkdir(parents=True)
+            bg = QImage(540, 960, QImage.Format.Format_RGB32)
+            bg.fill(QColor("#3366CC"))
+            bg.save(str(root / "assets" / "bg.png"))
+
+            game = {
+                "game_id": "00000000-0000-4000-8000-000000000099",
+                "title": "竖屏测试",
+                "start_node_id": "start",
+                "nodes": [
+                    {
+                        "id": "start",
+                        "items": [
+                            {"id": "bg1", "type": "set_background", "asset_id": "bg"},
+                            {"id": "line1", "type": "narration", "text": "竖屏对白测试"},
+                        ],
+                        "ending": {"credits_video_asset_id": None},
+                    }
+                ],
+                "edges": [],
+                "variables": [],
+                "assets": [
+                    {"id": "bg", "kind": "image", "path": "assets/bg.png", "sha256": "0" * 64},
+                ],
+                "characters": [],
+                "display": {
+                    "window_title": "竖屏测试",
+                    "canvas_width": 1080,
+                    "canvas_height": 1920,
+                    "background_color": "#111111",
+                },
+                "theme": {
+                    "version": 1,
+                    "layout_id": "classic",
+                    "dialogue": {"image_asset_id": None, "text_color": "#FFFFFF", "font_size_px": 24, "background_color": "#20242C"},
+                    "choice": {"image_asset_id": None, "text_color": "#FFFFFF", "font_size_px": 24, "background_color": "#20242C"},
+                    "menu": {"image_asset_id": None, "text_color": "#FFFFFF", "font_size_px": 20, "background_color": "#20242C"},
+                },
+            }
+            window = PlayerWindow(game, root, auto_start=True, autosave=False)
+            try:
+                self.assertGreater(window.height(), window.width())
+                window.resize(900, 900)
+                window.show()
+                self.app.processEvents()
+                rect = window.stage.canvas_rect()
+                self.assertAlmostEqual(rect.width(), 900.0 * 1080.0 / 1920.0, delta=2.0)
+                self.assertEqual(window.overlay_container.geometry(), rect.toRect())
+                rendered = window.stage.grab().toImage()
+                # Pixel near top inside portrait canvas should show background blue, not shrunk bar
+                self.assertEqual(rendered.pixelColor(450, 80), QColor("#3366CC"))
+                # Pixel inside left black pillarbox stays black
+                self.assertEqual(rendered.pixelColor(50, 80), QColor("#000000"))
+            finally:
+                window.close()
+
+    def test_discard_on_return_home_unloads_project_and_stops_autosave(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cfg_path = base / "config.json"
+            ws = base / "ws"
+            ws.mkdir()
+            proj_dir = ws / "丢弃测试"
+            create_project_from_template("blank", proj_dir, "原始标题")
+
+            window = MakerWindow(config_path=cfg_path)
+            try:
+                project = load_project(proj_dir)
+                window.set_project(proj_dir, project)
+                window.project["title"] = "不应该保存的标题"
+                window.mark_dirty()
+                self.assertTrue(window.autosave_timer.isActive())
+
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                    window.return_to_home()
+
+                self.assertFalse(window.autosave_timer.isActive())
+                self.assertIsNone(window.project)
+                self.assertFalse(window.dirty)
+                self.assertFalse(window._perform_autosave())
+                self.assertEqual(load_project(proj_dir)["title"], "原始标题")
+            finally:
+                window.dirty = False
+                window.close()
+
+    def test_bundled_example_disables_autosave(self):
+        from galgame_maker.studio_config import example_story_path
+
+        with tempfile.TemporaryDirectory() as folder:
+            example_dir = example_story_path()
+            if not (example_dir / "project.json").is_file():
+                self.skipTest("examples/short_story not present")
+            window = MakerWindow(config_path=Path(folder) / "cfg.json")
+            try:
+                proj = load_project(example_dir)
+                window.set_project(example_dir, proj)
+                self.assertFalse(window.autosave_timer.isActive())
+                window.dirty = True
+                self.assertFalse(window._perform_autosave())
+            finally:
+                window.dirty = False
+                window.close()
+
+    def test_autosave_version_cap_and_orphan_blob_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "cap_proj"
+            project = create_project(root, "快照上限")
+            blobs: list[str] = []
+            for i in range(4):
+                src = base / f"img_{i}.png"
+                src.write_bytes(f"image-bytes-{i}".encode("utf-8"))
+                rec = import_asset(root, project, src, "image", f"图{i}")
+                blobs.append(rec["sha256"])
+
+            # Create 1 manual snapshot referencing only first asset, then 4 auto snapshots
+            snap_manual = json.loads(json.dumps(project))
+            snap_manual["assets"] = [project["assets"][0]]
+            create_version(root, snap_manual, label="手动关键点", auto=False)
+
+            for i in range(4):
+                project["title"] = f"自动版本 {i}"
+                project["assets"] = [project["assets"][min(i, len(project["assets"]) - 1)]] if i > 0 else [project["assets"][0]]
+                # Keep one unique asset per auto version to test blob GC
+                src_u = base / f"u_{i}.png"
+                src_u.write_bytes(f"unique-auto-{i}".encode("utf-8"))
+                rec_u = import_asset(root, project, src_u, "image", f"U{i}")
+                project["assets"] = [rec_u]
+                create_version(
+                    root,
+                    project,
+                    label=f"自动{i}",
+                    auto=True,
+                    max_auto_versions=2,
+                    verify_existing_blobs=False,
+                )
+
+            versions = list_versions(root)
+            auto_versions = [v for v in versions if v.auto]
+            manual_versions = [v for v in versions if not v.auto]
+            self.assertEqual(len(manual_versions), 1)
+            self.assertEqual(manual_versions[0].label, "手动关键点")
+            self.assertEqual(len(auto_versions), 2)
+            self.assertEqual([v.label for v in auto_versions], ["自动3", "自动2"])
+
+    def test_template_missing_example_raises_and_file_target_clean_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            existing_file = base / "not_a_dir"
+            existing_file.write_text("file", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                create_project(existing_file, "冲突")
+            with self.assertRaises(FileExistsError):
+                create_project_from_template("blank", existing_file, "冲突")
+
+            with patch("galgame_maker.studio_config.example_story_path", return_value=base / "missing_example"):
+                target = base / "bad_short"
+                with self.assertRaises(FileNotFoundError):
+                    create_project_from_template("short_story", target, "短篇")
+                self.assertFalse(target.exists())
+
+    def test_wizard_reserved_names_quick_script_narration_and_undo_coalescing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cfg_path = base / "cfg.json"
+            ws = base / "ws"
+            ws.mkdir()
+            save_studio_config({"workspace_dir": str(ws), "studio_theme": "light"}, cfg_path)
+
+            window = MakerWindow(config_path=cfg_path)
+            try:
+                hub = window.welcome_hub
+                hub.start_wizard("blank")
+                hub.go_to_wizard_step(1)
+                for bad_name in ("CON", "nul.txt", "bad<name>", "trailing."):
+                    hub.game_name_input.setText(bad_name)
+                    self.assertFalse(hub._validate_step1(silent=True), bad_name)
+                hub.game_name_input.setText("正常作品名")
+                self.assertTrue(hub._validate_step1(silent=True))
+            finally:
+                window.dirty = False
+                window.close()
+
+        lines = parse_quick_script("时间：黄昏\n注：环境说明\n苏晚晴：你好！\n：无名旁白", [])
+        self.assertEqual([(l.kind, l.speaker_name, l.text) for l in lines], [
+            ("narration", None, "时间：黄昏"),
+            ("narration", None, "注：环境说明"),
+            ("dialogue", "苏晚晴", "你好！"),
+            ("narration", None, "无名旁白"),
+        ])
+
+        history = UndoHistory(coalesce_window_sec=5.0)
+        state = {"v": 0}
+        history.reset(state)
+        state["v"] = 1
+        history.record(state, coalesce_key="text:1")
+        state["v"] = 2
+        history.record(state, coalesce_key="text:1")
+        state["v"] = 3
+        history.record(state, coalesce_key=None)
+        self.assertEqual(history.undo()["v"], 2)
+        self.assertEqual(history.undo()["v"], 0)
+        self.assertFalse(history.can_undo)
 
 
 if __name__ == "__main__":

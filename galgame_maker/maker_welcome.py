@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,13 @@ from .studio_config import (
     example_story_path,
     scan_workspace_projects,
 )
+
+_WIN_ILLEGAL_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WIN_RESERVED_STEMS = {
+    "CON", "PRN", "AUX", "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
 
 
 class _TemplateCoverPreview(QWidget):
@@ -910,18 +918,28 @@ class WelcomeHubWidget(QWidget):
 
     def _validate_step1(self, *, silent: bool = True) -> bool:
         ws = self.workspace_input.text().strip()
-        name = self.game_name_input.text().strip()
+        raw_name = self.game_name_input.text()
+        name = raw_name.strip()
         err = ""
         if not ws or not Path(ws).is_dir():
             err = "请先选择一个有效的工作区文件夹"
         elif not name:
             err = "请输入游戏名称"
-        elif name in {".", ".."} or any(sep in name for sep in ("/", "\\", ":")) or Path(name).name != name:
-            err = "游戏名称不能包含路径分隔符或特殊目录名"
+        elif (
+            name in {".", ".."}
+            or _WIN_ILLEGAL_NAME_RE.search(name)
+            or Path(name).name != name
+        ):
+            err = "游戏名称不能包含路径分隔符或非法文件名字符 (<>:\"/\\|?*)"
+        elif name.endswith(".") or name.split(".", 1)[0].strip().upper() in _WIN_RESERVED_STEMS:
+            err = "游戏名称不能以句点结尾或使用 Windows 系统保留名称"
         else:
             target = Path(ws) / name
-            if target.exists() and any(target.iterdir()):
-                err = f"目录已存在且非空：{target}"
+            if target.exists():
+                if not target.is_dir():
+                    err = f"目标路径已存在且不是文件夹：{target}"
+                elif any(target.iterdir()):
+                    err = f"目录已存在且非空：{target}"
         self.name_error_label.setText(err)
         self.step1_next_btn.setEnabled(not err)
         if err and not silent:

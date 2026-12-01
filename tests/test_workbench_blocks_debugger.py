@@ -338,5 +338,138 @@ class WorkbenchIteration2UITests(unittest.TestCase):
                 window.close()
 
 
+class PR5ReviewRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_conditional_parallel_edges_disconnected_and_warnings(self):
+        n1, n2, n_disc, v_id = new_id(), new_id(), new_id(), new_id()
+        e1_id, e2_id = new_id(), new_id()
+        project = {
+            "schema_version": 2,
+            "project_id": new_id(),
+            "title": "条件路径测试",
+            "start_node_id": n1,
+            "nodes": [
+                {"id": n1, "name": "起点", "items": [], "choices": [], "ending": None},
+                {"id": n2, "name": "终点", "items": [], "choices": [], "ending": None},
+                {"id": n_disc, "name": "孤立节点", "items": [], "choices": [], "ending": None},
+            ],
+            "edges": [
+                {
+                    "id": e1_id,
+                    "from_node_id": n1,
+                    "to_node_id": n2,
+                    "condition": {"kind": "variable", "variable_id": v_id, "op": "ge", "value": 10},
+                    "effects": [{"variable_id": v_id, "op": "set", "value": 100}],
+                },
+                {
+                    "id": e2_id,
+                    "from_node_id": n1,
+                    "to_node_id": n2,
+                    "condition": {"kind": "variable", "variable_id": v_id, "op": "lt", "value": 10},
+                    "effects": [{"variable_id": v_id, "op": "set", "value": 5}],
+                },
+            ],
+            "variables": [
+                {"id": v_id, "name": "好感", "type": "int", "initial_value": 0, "scope": "global"}
+            ],
+            "assets": [],
+            "characters": [],
+        }
+
+        state_low = resolve_stage_state(project, n2, limit=0)
+        self.assertTrue(state_low.path_is_representative)
+        self.assertFalse(state_low.path_is_disconnected)
+        self.assertTrue(any("并行连接" in w for w in state_low.path_warnings))
+        self.assertEqual(state_low.variables[v_id], 5)
+        edge_sources = [s for s in state_low.sources if s.source_kind == "edge"]
+        self.assertEqual(len(edge_sources), 1)
+        self.assertEqual(edge_sources[0].edge_id, e2_id)
+
+        state_high = resolve_stage_state(project, n2, limit=0, var_overrides={v_id: 15})
+        edge_sources_high = [s for s in state_high.sources if s.source_kind == "edge"]
+        self.assertEqual(edge_sources_high[0].edge_id, e1_id)
+
+        disc_state = resolve_stage_state(project, n_disc, limit=0)
+        self.assertTrue(disc_state.path_is_disconnected)
+        self.assertTrue(any("无法从开场节点连通" in w for w in disc_state.path_warnings))
+
+    def test_set_project_clears_overrides_shift_tab_edge_jump_and_debug_playtest(self):
+        from galgame_maker.player import PlayerWindow
+        from galgame_maker.runtime_data import compile_game
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "pr5_proj"
+            project = create_project(root, "调试联动")
+            bg_file = Path(folder) / "bg.png"
+            bg_file.write_bytes(b"bg-bytes")
+            bgm_file = Path(folder) / "bgm.mp3"
+            bgm_file.write_bytes(b"bgm-bytes")
+            bg_rec = import_asset(root, project, bg_file, "image", "背景")
+            bgm_rec = import_asset(root, project, bgm_file, "bgm", "配乐")
+
+            window = MakerWindow()
+            window.set_project(root, project)
+            try:
+                var = {
+                    "id": new_id(), "name": "flag", "type": "bool",
+                    "initial_value": False, "scope": "global",
+                }
+                project["variables"].append(var)
+                n1 = window.editor.add_node("开场")
+                n2 = window.editor.add_node("第二章")
+                n2["ending"] = {"credits_video_asset_id": None}
+                window.editor.add_item(n1["id"], "set_background", asset_id=bg_rec["id"])
+                window.editor.add_item(n1["id"], "play_bgm", asset_id=bgm_rec["id"], loop=True, volume_pct=70)
+                window.editor.add_item(n2["id"], "narration", text="继承舞台")
+                edge = window.editor.add_edge(n1["id"], n2["id"], None)
+                edge["effects"] = [{"variable_id": var["id"], "op": "set", "value": True}]
+                window.refresh_story(n2["id"])
+
+                # Shift+Tab / Backtab must not trigger the Tab block palette
+                tab_called = []
+                window.items_list.tab_palette_requested.connect(lambda: tab_called.append(True))
+                shift_tab = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)
+                backtab = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+                window.items_list.event(shift_tab)
+                window.items_list.event(backtab)
+                self.assertEqual(tab_called, [])
+
+                # Edge source double click jumps to 后继连接 tab and selects edge
+                window.inspector_tabs.setCurrentIndex(0)
+                window.stage_debugger.edge_source_activated.emit(n1["id"], edge["id"])
+                self.assertIs(window.inspector_tabs.currentWidget(), window.edges_tab)
+                self.assertEqual(window.current_edge()["id"], edge["id"])
+
+                # Debug playtest inherits presentation (bg + bgm)
+                window.select_node(n2["id"])
+                with patch.object(PlayerWindow, "show", lambda self: None):
+                    window._playtest_with_overrides({var["id"]: True})
+                pw = window.preview_window
+                self.assertIsNotNone(pw)
+                try:
+                    self.assertEqual(pw.engine.presentation["background_asset_id"], bg_rec["id"])
+                    self.assertEqual(pw.current_bgm_asset_id, bgm_rec["id"])
+                finally:
+                    pw.close()
+
+                # Overrides reset cleanly on set_project & clear when no node is selected
+                window.stage_debugger.set_variable_override(var["id"], True)
+                self.assertTrue(window.stage_debugger.variable_overrides())
+                window.nodes_list.setCurrentRow(-1)
+                self.assertIn("未选中剧情节点", window.stage_debugger.overview_text.toPlainText())
+
+                root2 = Path(folder) / "pr5_proj2"
+                project2 = create_project(root2, "第二个项目")
+                window.set_project(root2, project2)
+                self.assertEqual(window.stage_debugger.variable_overrides(), {})
+                self.assertEqual(window.debug_var_overrides, {})
+            finally:
+                window.dirty = False
+                window.close()
+
+
 if __name__ == "__main__":
     unittest.main()
