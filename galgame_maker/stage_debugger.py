@@ -25,12 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from .effects import (
+    apply_curtain_state,
     format_performance_summary,
-    is_identity_camera,
-    normalize_camera,
-    normalize_curtain,
     normalize_filter,
     normalize_particle,
+    resting_camera_state,
 )
 
 
@@ -325,9 +324,9 @@ def resolve_stage_state(
                 bgm = None
                 source_map.pop("bgm", None)
             elif kind == "curtain":
-                state = normalize_curtain(item)
-                if state["action"] == "close":
-                    curtain = state
+                next_curtain, _cmd = apply_curtain_state(curtain, item)
+                curtain = next_curtain
+                if curtain is not None:
                     source_map["curtain"] = StateSource(
                         slot_key="curtain",
                         label="幕布效果",
@@ -338,15 +337,14 @@ def resolve_stage_state(
                         item_id=item["id"],
                     )
                 else:
-                    curtain = None
                     source_map.pop("curtain", None)
             elif kind == "camera":
-                state = normalize_camera(item)
-                if is_identity_camera(state):
+                resting = resting_camera_state(item)
+                if resting is None:
                     camera = None
                     source_map.pop("camera", None)
                 else:
-                    camera = state
+                    camera = resting
                     source_map["camera"] = StateSource(
                         slot_key="camera",
                         label="镜头运镜",

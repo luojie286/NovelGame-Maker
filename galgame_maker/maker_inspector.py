@@ -947,6 +947,7 @@ class ItemPropertyInspector(QFrame):
         self._item["action"] = action
         self._item["duration_ms"] = int(self.curtain_duration_spin.value())
         self._item["color"] = color
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _reset_camera_fields(self) -> None:
@@ -975,12 +976,14 @@ class ItemPropertyInspector(QFrame):
         self._item["shake_intensity"] = int(self.camera_shake_spin.value())
         self._item["vignette_pct"] = int(self.camera_vignette_spin.value())
         self._item["duration_ms"] = int(self.camera_duration_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_reset_camera_changed(self) -> None:
         if self._loading or self._item is None or self._item["type"] != "reset_camera":
             return
         self._item["duration_ms"] = int(self.reset_cam_duration_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_particle_changed(self) -> None:
@@ -989,6 +992,7 @@ class ItemPropertyInspector(QFrame):
         self._item["preset"] = self.particle_preset_combo.currentData() or "none"
         self._item["density"] = int(self.particle_density_spin.value())
         self._item["fade_ms"] = int(self.particle_fade_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_filter_changed(self) -> None:
@@ -996,12 +1000,14 @@ class ItemPropertyInspector(QFrame):
             return
         self._item["preset"] = self.filter_preset_combo.currentData() or "none"
         self._item["intensity_pct"] = int(self.filter_intensity_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_wait_changed(self) -> None:
         if self._loading or self._item is None or self._item["type"] != "wait":
             return
         self._item["duration_ms"] = int(self.wait_duration_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
 
