@@ -436,3 +436,32 @@ def verify_assets(
                 "path": asset["path"], "issue": "mismatch",
             })
     return issues
+
+
+_SAFE_GAME_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_game_id(game_id: str) -> str:
+    """Validate game_id as a single safe path segment without path traversal."""
+    if (
+        not isinstance(game_id, str)
+        or not game_id
+        or game_id == "."
+        or ".." in game_id
+        or not _SAFE_GAME_ID_RE.fullmatch(game_id)
+    ):
+        raise ValueError(f"invalid game_id: {game_id!r}")
+    return game_id
+
+
+def local_appdata_root(local_appdata: Path | str | None = None) -> Path:
+    """Resolve user data root, falling back when LOCALAPPDATA is unset."""
+    if local_appdata is not None:
+        return Path(local_appdata)
+    env_root = os.environ.get("LOCALAPPDATA", "").strip()
+    if env_root:
+        return Path(env_root)
+    try:
+        return Path.home() / ".local" / "share"
+    except RuntimeError:
+        return Path(tempfile.gettempdir()) / "local_share"

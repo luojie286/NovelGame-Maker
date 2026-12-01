@@ -322,6 +322,31 @@ def asset_references(project: dict, asset_id: str) -> list[str]:
     return references
 
 
+def asset_reference_counts(project: dict) -> dict[str, int]:
+    """Count total project references per asset ID in a single pass."""
+    counts: dict[str, int] = {}
+
+    def _bump(asset_id: str | None) -> None:
+        if asset_id:
+            counts[asset_id] = counts.get(asset_id, 0) + 1
+
+    for character in project.get("characters", []):
+        _bump(character.get("reference_art_id"))
+    for document in project.get("documents", []):
+        _bump(document.get("source_asset_id"))
+    for node in project.get("nodes", []):
+        for item in node.get("items", []):
+            if item.get("voice_asset_id"):
+                _bump(item.get("voice_asset_id"))
+            elif item.get("asset_id"):
+                _bump(item.get("asset_id"))
+        _bump((node.get("ending") or {}).get("credits_video_asset_id"))
+    for style in project.get("theme", {}).values():
+        if isinstance(style, dict):
+            _bump(style.get("image_asset_id"))
+    return counts
+
+
 class AssetPanel(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -511,8 +536,9 @@ class AssetPanel(QWidget):
         root_all.setData(0, Qt.ItemDataRole.UserRole, ("全部", None))
         self.folder_tree.addTopLevelItem(root_all)
 
+        ref_counts = asset_reference_counts(self.window.project) if self.window.project else {}
         unused_count = (
-            sum(1 for a in assets if not asset_references(self.window.project, a["id"]))
+            sum(1 for a in assets if ref_counts.get(a["id"], 0) == 0)
             if self.window.project
             else 0
         )
@@ -618,8 +644,20 @@ class AssetPanel(QWidget):
 
     def select_asset(self, asset_id: str, kind: str):
         self._active_folder_tag = None
+        self._unused_folder_active = False
+        self.unused_only_check.blockSignals(True)
+        self.unused_only_check.setChecked(False)
+        self.unused_only_check.blockSignals(False)
+        if self.folder_tree.topLevelItemCount() > 0:
+            self.folder_tree.blockSignals(True)
+            self.folder_tree.setCurrentItem(self.folder_tree.topLevelItem(0))
+            self.folder_tree.blockSignals(False)
+        self.kind.blockSignals(True)
         self.kind.setCurrentText(kind)
+        self.kind.blockSignals(False)
+        self.query.blockSignals(True)
         self.query.clear()
+        self.query.blockSignals(False)
         self.refresh()
         for index in range(self.list.count()):
             row = self.list.item(index)
@@ -638,11 +676,12 @@ class AssetPanel(QWidget):
         kind_filter = self.kind.currentText()
         if self.window.project:
             unused_only = self._unused_folder_active or self.unused_only_check.isChecked()
+            ref_counts = asset_reference_counts(self.window.project)
             for asset in self.window.project["assets"]:
                 if kind_filter != "全部" and asset["kind"] != kind_filter:
                     continue
-                refs = asset_references(self.window.project, asset["id"])
-                if unused_only and refs:
+                ref_count = ref_counts.get(asset["id"], 0)
+                if unused_only and ref_count:
                     continue
                 tags = asset.get("tags", [])
                 detail = variant_description(asset, self.window.project)
@@ -660,7 +699,7 @@ class AssetPanel(QWidget):
                 tag_suffix = f"\n[{'/'.join(tags)}]" if tags else ""
                 row = QListWidgetItem(self._asset_icon(asset), f"{asset['name']}{tag_suffix}")
                 row.setData(Qt.ItemDataRole.UserRole, asset["id"])
-                ref_info = f"引用 {len(refs)} 处" if refs else "未使用（导出时自动裁剪）"
+                ref_info = f"引用 {ref_count} 处" if ref_count else "未使用（导出时自动裁剪）"
                 row.setToolTip(" · ".join(filter(None, (asset["name"], KIND_LABELS[asset["kind"]], detail, ref_info))))
                 self.list.addItem(row)
                 if asset["id"] == selected_id:

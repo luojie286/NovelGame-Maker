@@ -13,10 +13,10 @@ from PySide6.QtCore import QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
-    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter,
+    QAbstractSpinBox, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsScene, QHBoxLayout,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
     QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -574,7 +574,7 @@ class MakerWindow(QMainWindow):
 
         dup_action = QAction("复制选中剧本块", self)
         dup_action.setShortcut(QKeySequence("Ctrl+D"))
-        dup_action.triggered.connect(self.duplicate_item)
+        dup_action.triggered.connect(self._on_duplicate_shortcut)
         edit_menu.addAction(dup_action)
 
     def _make_story_tab(self):
@@ -2964,6 +2964,7 @@ class MakerWindow(QMainWindow):
             return
         items = node.get("items", [])
         if len(ordered_ids) != len(items) or set(ordered_ids) != {it["id"] for it in items}:
+            self.on_node_selected(None, None)
             return
         if [it["id"] for it in items] == ordered_ids:
             return
@@ -2972,6 +2973,18 @@ class MakerWindow(QMainWindow):
         self.mark_dirty()
         self.items_list.viewport().update()
         self.update_live_preview()
+
+    def _on_duplicate_shortcut(self) -> None:
+        if getattr(self, "tabs", None) is not None and self.tabs.currentWidget() is not self.story_tab:
+            return
+        focus = QApplication.focusWidget()
+        if focus is not None and (
+            isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
+            or (isinstance(focus, QComboBox) and focus.isEditable())
+            or (hasattr(self, "story_tab") and not (focus is self.story_tab or self.story_tab.isAncestorOf(focus)))
+        ):
+            return
+        self.duplicate_item()
 
     def duplicate_item(self) -> None:
         node = self.current_node()

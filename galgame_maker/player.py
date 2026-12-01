@@ -399,12 +399,14 @@ class PlayerSettingsDialog(QDialog):
     """In-game mixer and text-pacing settings modal."""
 
     settings_changed = Signal(dict)
+    settings_committed = Signal(dict)
 
     def __init__(self, settings: dict[str, int], parent=None):
         super().__init__(parent)
         self.setWindowTitle("游戏设置 · 音量与文字速度")
         self.resize(440, 320)
         self._loading = False
+        self._dirty_persist = False
         self._settings = normalize_player_settings(settings)
 
         layout = QVBoxLayout(self)
@@ -450,13 +452,28 @@ class PlayerSettingsDialog(QDialog):
             val_label.setText(fmt(val))
             if not self._loading:
                 self._settings[key] = int(val)
+                self._dirty_persist = True
                 self.settings_changed.emit(dict(self._settings))
 
         slider.valueChanged.connect(on_changed)
+        slider.sliderReleased.connect(self._commit_pending_settings)
         row.addWidget(slider, 1)
         row.addWidget(val_label)
         form.addRow(title, row)
         return slider, val_label
+
+    def _commit_pending_settings(self) -> None:
+        if self._dirty_persist:
+            self._dirty_persist = False
+            self.settings_committed.emit(dict(self._settings))
+
+    def done(self, result: int) -> None:
+        self._commit_pending_settings()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._commit_pending_settings()
+        super().closeEvent(event)
 
     def reset_defaults(self) -> None:
         self._loading = True
@@ -469,7 +486,9 @@ class PlayerSettingsDialog(QDialog):
             self.auto_slider.setValue(self._settings["auto_delay_ms"])
         finally:
             self._loading = False
+        self._dirty_persist = False
         self.settings_changed.emit(dict(self._settings))
+        self.settings_committed.emit(dict(self._settings))
 
     def current_settings(self) -> dict[str, int]:
         return dict(self._settings)
@@ -763,22 +782,33 @@ class PlayerWindow(QMainWindow):
         self.bgm.audioOutput().setVolume(max(0.0, min(1.0, bgm_vol)))
         if self.voice is not None and self.voice.audioOutput() is not None:
             self.voice.audioOutput().setVolume(max(0.0, min(1.0, self.player_settings["voice_volume_pct"] / 100.0)))
+        sfx_scale = self.player_settings["sfx_volume_pct"] / 100.0
+        for effect in self.effects:
+            output = effect.audioOutput()
+            if output is not None:
+                raw_pct = effect.property("base_volume_pct")
+                base_pct = int(raw_pct) if raw_pct is not None else 100
+                output.setVolume(max(0.0, min(1.0, (base_pct / 100.0) * sfx_scale)))
 
     def apply_player_settings(self, settings: dict[str, int], *, persist: bool = True) -> None:
         self.player_settings = normalize_player_settings(settings)
         self.timer.setInterval(int(self.player_settings["text_speed_ms"]))
         self._apply_audio_volumes()
         if persist and (self.autosave or self._local_appdata is not None):
-            save_player_settings(
-                self.game.get("game_id", "default"),
-                self.player_settings,
-                self._local_appdata,
-            )
+            try:
+                save_player_settings(
+                    self.game.get("game_id", "default"),
+                    self.player_settings,
+                    self._local_appdata,
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                self.statusBar().showMessage(f"保存设置失败：{exc}", 4000)
 
     def show_settings(self) -> None:
         self.set_mode(None)
         dialog = PlayerSettingsDialog(self.player_settings, parent=self)
-        dialog.settings_changed.connect(lambda s: self.apply_player_settings(s, persist=True))
+        dialog.settings_changed.connect(lambda s: self.apply_player_settings(s, persist=False))
+        dialog.settings_committed.connect(lambda s: self.apply_player_settings(s, persist=True))
         dialog.exec()
 
     def set_ui_hidden(self, hidden: bool) -> None:
@@ -804,12 +834,16 @@ class PlayerWindow(QMainWindow):
             else:
                 self.showFullScreen()
             return
+        if event.key() == Qt.Key.Key_Escape:
+            if self.pages.currentIndex() == 1 and self.ui_hidden:
+                self.set_ui_hidden(False)
+                return
+            if self.isFullScreen():
+                self.showNormal()
+                return
         if self.pages.currentIndex() == 1:
             if event.key() == Qt.Key.Key_H:
                 self.toggle_ui_hidden()
-                return
-            if event.key() == Qt.Key.Key_Escape and self.ui_hidden:
-                self.set_ui_hidden(False)
                 return
             if event.key() in {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
                 self.advance()

@@ -39,8 +39,11 @@ def normalize_player_settings(raw: dict[str, Any] | None) -> dict[str, int]:
 
 
 def player_settings_path(game_id: str, local_appdata: Path | str | None = None) -> Path:
-    root = Path(local_appdata) if local_appdata is not None else Path(os.environ["LOCALAPPDATA"])
-    return root / "GalGameMaker" / "Settings" / f"{game_id}.json"
+    from .project import local_appdata_root, validate_game_id
+
+    safe_id = validate_game_id(game_id)
+    root = local_appdata_root(local_appdata)
+    return root / "GalGameMaker" / "Settings" / f"{safe_id}.json"
 
 
 def load_player_settings(
