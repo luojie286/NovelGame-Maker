@@ -969,7 +969,10 @@ class MakerWindow(QMainWindow):
             self.character_panel.refresh()
             self.text_panel.refresh()
             self.theme_panel.load_part()
-            self.publish_panel.refresh()
+            if self.tabs.currentWidget() is self.publish_panel:
+                self.publish_panel.refresh()
+            else:
+                self.publish_panel.mark_stale()
             self.quick_composer.refresh_characters(self.project.get("characters", []))
             self.schedule_branch_check()
         finally:
@@ -1007,7 +1010,10 @@ class MakerWindow(QMainWindow):
             self.mark_dirty()
             self.refresh_story(node_id)
             self.text_panel.refresh()
-            self.publish_panel.refresh()
+            if self.tabs.currentWidget() is self.publish_panel:
+                self.publish_panel.refresh()
+            else:
+                self.publish_panel.mark_stale()
             self.update_live_preview()
             self.statusBar().showMessage(f"全局替换完成：共替换 {dialog.applied_count} 处", 5000)
 
@@ -1093,6 +1099,7 @@ class MakerWindow(QMainWindow):
         self.character_panel.refresh()
         self.text_panel.refresh()
         self.version_panel.refresh()
+        self.publish_panel.mark_stale()
         self.update_title()
         self._configure_autosave()
 
@@ -1218,7 +1225,10 @@ class MakerWindow(QMainWindow):
         self.text_panel.refresh()
         self.theme_panel.load_part()
         self.version_panel.refresh()
-        self.publish_panel.refresh()
+        if self.tabs.currentWidget() is self.publish_panel:
+            self.publish_panel.refresh()
+        else:
+            self.publish_panel.mark_stale()
         self.root_stack.setCurrentWidget(self.workspace_widget)
         self._configure_autosave()
         if self._persist_config:

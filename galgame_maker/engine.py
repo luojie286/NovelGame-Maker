@@ -403,9 +403,13 @@ class StoryEngine:
             values = snapshot["variables"]
             if set(values) != set(self.variables):
                 raise StoryError("save variables do not match the game")
-            text = self.render_plain_text(items[index]["text"], values)
+            raw_text = items[index]["text"]
+            text = self.render_plain_text(raw_text, values)
             if not valid_page_start(text, offset) or (text and offset >= len(text)) or (not text and offset != 0):
-                raise StoryError("save page offset is invalid")
+                if text != raw_text:
+                    offset = 0
+                else:
+                    raise StoryError("save page offset is invalid")
         else:
             if item_id is not None:
                 raise StoryError("save item_id must be null outside text")

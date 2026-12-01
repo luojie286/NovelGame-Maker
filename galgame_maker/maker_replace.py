@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -23,6 +23,64 @@ from PySide6.QtWidgets import (
 )
 
 
+_MARKUP_SPAN_RE = re.compile(r"\[/?(?:b|i|color=[^\]]*|ruby=[^\]]*)\]|\{\{[^}]*\}\}")
+
+
+def _validate_regex_replacement(pattern: re.Pattern[str], replacement: str) -> None:
+    """Validate regex backreferences upfront even if 0 matches occur."""
+    i = 0
+    n = len(replacement)
+    while i < n:
+        ch = replacement[i]
+        if ch != "\\":
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise ValueError("替换模板无效：末尾存在孤立的反斜杠")
+        nxt = replacement[i + 1]
+        if nxt == "\\":
+            i += 2
+            continue
+        if nxt == "g":
+            if i + 2 >= n or replacement[i + 2] != "<":
+                raise ValueError("替换模板无效：\\g 缺少分组尖括号")
+            end = replacement.find(">", i + 3)
+            if end == -1:
+                raise ValueError("替换模板无效：\\g<...> 未闭合")
+            grp = replacement[i + 3 : end]
+            if not grp:
+                raise ValueError("替换模板无效：\\g<> 分组名不能为空")
+            if grp.isdigit():
+                if int(grp) > pattern.groups:
+                    raise ValueError(f"替换模板无效：不存在分组 \\g<{grp}>")
+            elif grp not in pattern.groupindex:
+                raise ValueError(f"替换模板无效：未知命名分组 \\g<{grp}>")
+            i = end + 1
+            continue
+        if nxt.isdigit() and nxt != "0":
+            j = i + 2
+            if j < n and replacement[j].isdigit():
+                j += 1
+            num = int(replacement[i + 1 : j])
+            if num > pattern.groups:
+                raise ValueError(f"替换模板无效：不存在分组 \\{num}")
+            i = j
+            continue
+        i += 2
+
+
+def _matches_touch_markup(pattern: re.Pattern[str], before: str, replacement: str) -> bool:
+    markup_spans = [m.span() for m in _MARKUP_SPAN_RE.finditer(before)]
+    if not markup_spans:
+        return bool(_MARKUP_SPAN_RE.search(replacement) or any(ch in replacement for ch in "[]{}"))
+    for match in pattern.finditer(before):
+        s, e = match.span()
+        for ms, me in markup_spans:
+            if s < me and e > ms:
+                return True
+    return False
+
+
 @dataclass(frozen=True)
 class ReplaceMatch:
     """One candidate replacement with precomputed diff preview."""
@@ -35,6 +93,7 @@ class ReplaceMatch:
     before_text: str
     after_text: str
     match_count: int
+    touches_markup: bool = False
 
 
 def find_replace_matches(
@@ -54,6 +113,8 @@ def find_replace_matches(
         pattern = re.compile(query if use_regex else re.escape(query), flags)
     except re.error as error:
         raise ValueError(f"正则表达式无效：{error}") from error
+    if use_regex:
+        _validate_regex_replacement(pattern, replacement)
 
     active_scopes = scopes or {"node_item", "choice", "document"}
     chars = {c["id"]: c["name"] for c in project.get("characters", [])}
@@ -64,7 +125,7 @@ def find_replace_matches(
             if use_regex:
                 return pattern.subn(replacement, text)
             return pattern.subn(lambda _m: replacement, text)
-        except re.error as error:
+        except (re.error, IndexError) as error:
             raise ValueError(f"替换模板无效：{error}") from error
 
     for node in project.get("nodes", []):
@@ -92,6 +153,7 @@ def find_replace_matches(
                             before_text=before,
                             after_text=after,
                             match_count=count,
+                            touches_markup=_matches_touch_markup(pattern, before, replacement),
                         )
                     )
         if "choice" in active_scopes:
@@ -109,6 +171,7 @@ def find_replace_matches(
                             before_text=before,
                             after_text=after,
                             match_count=count,
+                            touches_markup=_matches_touch_markup(pattern, before, replacement),
                         )
                     )
 
@@ -128,6 +191,7 @@ def find_replace_matches(
                         before_text=before,
                         after_text=after,
                         match_count=count,
+                        touches_markup=_matches_touch_markup(pattern, before, replacement),
                     )
                 )
 
@@ -180,6 +244,10 @@ class SearchReplaceDialog(QDialog):
         self.project = project
         self._matches: list[ReplaceMatch] = []
         self.applied_count = 0
+        self._debounce_timer = QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.setInterval(250)
+        self._debounce_timer.timeout.connect(self.refresh_matches)
 
         self.setWindowTitle("全局查找与替换 · Ctrl+H")
         self.resize(720, 540)
@@ -191,12 +259,12 @@ class SearchReplaceDialog(QDialog):
         form.setSpacing(6)
         self.find_input = QLineEdit()
         self.find_input.setPlaceholderText("输入要查找的词句、人名或正则表达式…")
-        self.find_input.textChanged.connect(self.refresh_matches)
+        self.find_input.textChanged.connect(self._debounce_timer.start)
         form.addRow("查找内容", self.find_input)
 
         self.replace_input = QLineEdit()
         self.replace_input.setPlaceholderText("输入替换后的文本（留空则删除匹配片段）…")
-        self.replace_input.textChanged.connect(self.refresh_matches)
+        self.replace_input.textChanged.connect(self._debounce_timer.start)
         form.addRow("替换为", self.replace_input)
         layout.addLayout(form)
 
@@ -272,6 +340,7 @@ class SearchReplaceDialog(QDialog):
         return scopes
 
     def refresh_matches(self) -> None:
+        self._debounce_timer.stop()
         self.matches_list.clear()
         self.diff_preview.clear()
         self._matches = []
@@ -295,14 +364,18 @@ class SearchReplaceDialog(QDialog):
             return
 
         total_hits = sum(m.match_count for m in self._matches)
-        self.summary_label.setText(
-            f"共匹配 {len(self._matches)} 条记录（{total_hits} 处变更）"
-            if self._matches
-            else "未找到需要替换的匹配项"
-        )
+        markup_hits = sum(1 for m in self._matches if m.touches_markup)
+        if self._matches:
+            summary = f"共匹配 {len(self._matches)} 条记录（{total_hits} 处变更）"
+            if markup_hits:
+                summary += f"  ⚠️ {markup_hits} 条涉及 [富文本]/{{变量}} 标记"
+            self.summary_label.setText(summary)
+        else:
+            self.summary_label.setText("未找到需要替换的匹配项")
         for m in self._matches:
             snippet = m.after_text.replace("\n", " ")[:48]
-            row = QListWidgetItem(f"{m.location_label} ({m.match_count} 处) → {snippet}")
+            warn = " ⚠️含标记" if m.touches_markup else ""
+            row = QListWidgetItem(f"{m.location_label}{warn} ({m.match_count} 处) → {snippet}")
             row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             row.setCheckState(Qt.CheckState.Checked)
             row.setData(Qt.ItemDataRole.UserRole, m.match_id)
@@ -320,8 +393,9 @@ class SearchReplaceDialog(QDialog):
         if not isinstance(match, ReplaceMatch):
             self.diff_preview.clear()
             return
+        note = "\n⚠️ 注意：本次替换会修改富文本标签 [..] 或变量占位符 {{..}}，请仔细核对。" if match.touches_markup else ""
         self.diff_preview.setPlainText(
-            f"【位置】{match.location_label}\n"
+            f"【位置】{match.location_label}{note}\n"
             f"【替换前】{match.before_text}\n"
             f"【替换后】{match.after_text}"
         )

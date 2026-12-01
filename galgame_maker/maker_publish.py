@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from .branch_check import BranchCheckCache
 from .effects import PERFORMANCE_ITEM_TYPES
 from .project import normalized_project_settings, resolve_asset_path, verify_assets
-from .rich_text import strip_rich_tags
+from .rich_text import extract_variable_names, strip_rich_tags
 from .runtime_data import CompileError, compile_game
 
 
@@ -108,6 +108,7 @@ def analyze_publish_readiness(
     *,
     branch_cache: BranchCheckCache | None = None,
     player_bundle: Path | str | None = None,
+    hash_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> PublishReport:
     """Run compilation, SHA-256 verification, unused-asset audit, and compute statistics."""
     root_path = Path(root)
@@ -127,16 +128,26 @@ def analyze_publish_readiness(
     narration_count = 0
     effect_block_count = 0
     total_words = 0
+    declared_vars = {str(v.get("name", "")) for v in project.get("variables", [])}
+    unresolved_vars: set[str] = set()
 
     for node in nodes:
         for item in node.get("items", []):
             kind = item.get("type")
             if kind == "dialogue":
                 dialogue_count += 1
-                total_words += len(re.sub(r"\s+", "", strip_rich_tags(item.get("text", ""))))
+                raw_text = item.get("text", "")
+                total_words += len(re.sub(r"\s+", "", strip_rich_tags(raw_text)))
+                unresolved_vars.update(
+                    name for name in extract_variable_names(raw_text) if name not in declared_vars
+                )
             elif kind == "narration":
                 narration_count += 1
-                total_words += len(re.sub(r"\s+", "", strip_rich_tags(item.get("text", ""))))
+                raw_text = item.get("text", "")
+                total_words += len(re.sub(r"\s+", "", strip_rich_tags(raw_text)))
+                unresolved_vars.update(
+                    name for name in extract_variable_names(raw_text) if name not in declared_vars
+                )
             elif kind in PERFORMANCE_ITEM_TYPES:
                 effect_block_count += 1
         for choice in node.get("choices", []):
@@ -185,16 +196,35 @@ def analyze_publish_readiness(
                 )
             )
 
-    # 3. Asset SHA-256 verification
-    issues = verify_assets(root_path, project)
-    if issues:
-        first = issues[0]
+    # 3. Used / unused asset determination (clamped to defined project assets)
+    known_asset_ids = {a["id"] for a in assets}
+    if compiled is not None:
+        used_ids = {a["id"] for a in compiled.get("assets", [])} & known_asset_ids
+    else:
+        used_ids = _fallback_used_asset_ids(project) & known_asset_ids
+    unused_asset_ids = [a["id"] for a in assets if a["id"] not in used_ids]
+
+    # 4. Asset SHA-256 verification (used assets block export; unused mismatch warns only)
+    issues = verify_assets(root_path, project, hash_cache=hash_cache)
+    used_issues = [issue for issue in issues if issue.get("asset_id") in used_ids]
+    if used_issues:
+        first = used_issues[0]
         checks.append(
             ReadinessCheck(
                 "assets_sha256",
                 "素材 SHA-256 完整性",
                 "error",
-                f"发现 {len(issues)} 项素材异常，首个异常：{first['name']} ({first['issue']})",
+                f"发现 {len(used_issues)} 项在用素材异常，首个异常：{first['name']} ({first['issue']})",
+            )
+        )
+    elif issues:
+        first = issues[0]
+        checks.append(
+            ReadinessCheck(
+                "assets_sha256",
+                "素材 SHA-256 完整性",
+                "warning",
+                f"检测到 {len(issues)} 个未引用素材校验异常（不影响导出）：{first['name']} ({first['issue']})",
             )
         )
     else:
@@ -207,12 +237,7 @@ def analyze_publish_readiness(
             )
         )
 
-    # 4. Used / unused asset audit & size estimation
-    if compiled is not None:
-        used_ids = {a["id"] for a in compiled.get("assets", [])}
-    else:
-        used_ids = _fallback_used_asset_ids(project)
-    unused_asset_ids = [a["id"] for a in assets if a["id"] not in used_ids]
+    # 5. Unused asset audit
     if unused_asset_ids:
         checks.append(
             ReadinessCheck(
@@ -229,6 +254,17 @@ def analyze_publish_readiness(
                 "素材裁剪分析",
                 "pass",
                 "工程内所有素材均已被剧情或界面主题使用",
+            )
+        )
+
+    if unresolved_vars:
+        preview = ", ".join(sorted(unresolved_vars)[:5])
+        checks.append(
+            ReadinessCheck(
+                "unresolved_vars",
+                "文本变量插值检查",
+                "warning",
+                f"存在 {len(unresolved_vars)} 个未定义变量占位符：{preview}",
             )
         )
 
@@ -285,6 +321,8 @@ class PublishPanel(QWidget):
     def __init__(self, maker):
         super().__init__()
         self.maker = maker
+        self._hash_cache: dict[tuple[str, int, int], str] = {}
+        self._stale = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
         outer.setSpacing(12)
@@ -373,7 +411,25 @@ class PublishPanel(QWidget):
         grid.addWidget(card, 0, col)
         return val
 
+    def mark_stale(self) -> None:
+        self._stale = True
+        self._hash_cache.clear()
+        if self.maker.project is None or self.maker.root is None:
+            self.checks_list.clear()
+            self.readiness_banner.setText("尚未打开项目")
+            for lbl in (
+                self.kpi_nodes_val,
+                self.kpi_words_val,
+                self.kpi_endings_val,
+                self.kpi_size_val,
+            ):
+                lbl.setText("-")
+            self.meta_summary_label.setText("")
+        else:
+            self.readiness_banner.setText("⏳ 工程已变更，点击「重新体检」或切换到此页时自动刷新")
+
     def refresh(self) -> PublishReport | None:
+        self._stale = False
         self.checks_list.clear()
         if self.maker.project is None or self.maker.root is None:
             self.readiness_banner.setText("尚未打开项目")
@@ -391,6 +447,7 @@ class PublishPanel(QWidget):
             self.maker.project,
             self.maker.root,
             branch_cache=self.maker.branch_cache,
+            hash_cache=self._hash_cache,
         )
         s = report.stats
         self.kpi_nodes_val.setText(f"{s.node_count} 节点 · {s.edge_count} 连线")

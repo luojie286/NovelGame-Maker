@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -894,8 +895,15 @@ class ItemPropertyInspector(QFrame):
 
     def _insert_ruby_tag(self) -> None:
         reading, accepted = QInputDialog.getText(self, "添加注音", "注音读法（Ruby）：", text="zhù yīn")
-        if accepted and reading.strip():
-            self.wrap_selection_with_tag(f"[ruby={reading.strip()}]", "[/ruby]", "文字")
+        if not accepted:
+            return
+        cleaned = reading.strip()
+        if not cleaned:
+            return
+        if any(ch in cleaned for ch in ("[", "]", "\r", "\n")):
+            QMessageBox.warning(self, "注音格式无效", "注音读法不能包含方括号 [ ] 或换行符。")
+            return
+        self.wrap_selection_with_tag(f"[ruby={cleaned}]", "[/ruby]", "文字")
 
     def _insert_selected_variable(self) -> None:
         var_name = self.rt_var_combo.currentData()
