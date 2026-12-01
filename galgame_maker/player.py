@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 import json
 import sys
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .effects import resting_camera_state
 from .engine import StoryEngine, StoryError
 from .project import resolve_asset_path
 from .rich_text import RichSpan, slice_rich_spans, spans_to_qt_html
@@ -24,6 +26,7 @@ from .saves import AUTO_SLOT, SaveSlot, list_save_slots, load_game, save_game
 from .stage_effects import (
     apply_camera_transform,
     paint_curtain,
+    paint_dimmed_sprite,
     paint_particles,
     paint_screen_filter,
     paint_vignette,
@@ -33,7 +36,7 @@ from .text_pages import grapheme_ends
 
 
 class Stage(QWidget):
-    """Paint the 1920×1080 story canvas without stretching source images."""
+    """Paint the configured canvas aspect ratio without stretching source images."""
 
     clicked = Signal()
 
@@ -55,7 +58,47 @@ class Stage(QWidget):
         self._curtain_action: str = "close"
         self._curtain_elapsed_ms: int = 0
         self._curtain_duration_ms: int = 0
-        self.setMinimumSize(480, 270)
+        self._overlay_widget: QWidget | None = None
+        cw, ch = self.canvas_dimensions()
+        if ch > cw:
+            self.setMinimumSize(270, 420)
+        elif cw == ch:
+            self.setMinimumSize(320, 320)
+        else:
+            self.setMinimumSize(480, 270)
+
+    def canvas_dimensions(self) -> tuple[float, float]:
+        display = self.game.get("display") or {}
+        try:
+            canvas_w = float(display.get("canvas_width", 1920) or 1920)
+        except (TypeError, ValueError):
+            canvas_w = 1920.0
+        try:
+            canvas_h = float(display.get("canvas_height", 1080) or 1080)
+        except (TypeError, ValueError):
+            canvas_h = 1080.0
+        return max(1.0, canvas_w), max(1.0, canvas_h)
+
+    def canvas_rect(self) -> QRectF:
+        canvas_w, canvas_h = self.canvas_dimensions()
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        scale = min(w / canvas_w, h / canvas_h)
+        rw = canvas_w * scale
+        rh = canvas_h * scale
+        return QRectF((w - rw) / 2.0, (h - rh) / 2.0, rw, rh)
+
+    def set_overlay_widget(self, widget: QWidget) -> None:
+        self._overlay_widget = widget
+        self._sync_overlay_geometry()
+
+    def _sync_overlay_geometry(self) -> None:
+        if self._overlay_widget is not None:
+            self._overlay_widget.setGeometry(self.canvas_rect().toRect())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_overlay_geometry()
 
     def start_curtain_anim(self, cmd: dict) -> None:
         dur = int(cmd.get("duration_ms", 0))
@@ -89,6 +132,7 @@ class Stage(QWidget):
         self._cam_shake = int(shake_intensity)
 
     def reset_effects(self) -> None:
+        self.presentation = {}
         self.active_character_id = None
         self._time_sec = 0.0
         self._cam_from = None
@@ -105,6 +149,9 @@ class Stage(QWidget):
         return bool(particle and particle.get("preset", "none") != "none")
 
     def needs_animation(self) -> bool:
+        win = self.window()
+        if win is not None and win.isMinimized():
+            return False
         return bool(
             self._cam_duration_ms > 0
             or self._curtain_duration_ms > 0
@@ -112,6 +159,9 @@ class Stage(QWidget):
         )
 
     def tick_animation(self, dt_ms: int = 33) -> bool:
+        win = self.window()
+        if win is not None and win.isMinimized():
+            return False
         changed = False
         if self._cam_duration_ms > 0:
             self._cam_elapsed_ms += dt_ms
@@ -148,8 +198,7 @@ class Stage(QWidget):
 
     def paintEvent(self, event):
         display = self.game.get("display") or {}
-        canvas_w = float(display.get("canvas_width", 1920) or 1920)
-        canvas_h = float(display.get("canvas_height", 1080) or 1080)
+        canvas_w, canvas_h = self.canvas_dimensions()
         bg_raw = display.get("background_color", "#000000")
         bg_color = (
             QColor(bg_raw)
@@ -160,18 +209,13 @@ class Stage(QWidget):
             bg_color = QColor("#000000")
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        outer_scale = min(self.width() / canvas_w, self.height() / canvas_h)
-        outer_ox = (self.width() - canvas_w * outer_scale) / 2.0
-        outer_oy = (self.height() - canvas_h * outer_scale) / 2.0
-        painter.fillRect(
-            QRectF(outer_ox, outer_oy, canvas_w * outer_scale, canvas_h * outer_scale),
-            bg_color,
-        )
-        scale = min((canvas_w * outer_scale) / 1920.0, (canvas_h * outer_scale) / 1080.0)
-        painter.translate((self.width() - 1920.0 * scale) / 2.0, (self.height() - 1080.0 * scale) / 2.0)
-        painter.scale(scale, scale)
-        stage_rect = QRectF(0, 0, 1920.0, 1080.0)
-        painter.setClipRect(stage_rect)
+        rect = self.canvas_rect()
+        painter.save()
+        painter.setClipRect(rect)
+        painter.fillRect(rect, bg_color)
+        painter.translate(rect.x(), rect.y())
+        painter.scale(rect.width() / canvas_w, rect.height() / canvas_h)
+        stage_rect = QRectF(0.0, 0.0, canvas_w, canvas_h)
 
         active_cam = self.presentation.get("camera")
         prev_cam = None
@@ -205,24 +249,31 @@ class Stage(QWidget):
             anim_t=cam_t,
             shake_intensity=shake_intensity,
             shake_phase=shake_phase,
+            stage_w=canvas_w,
+            stage_h=canvas_h,
         )
         background_id = self.presentation.get("background_asset_id")
         if background_id and background_id in self.assets:
             image = self.image(background_id)
             if not image.isNull():
-                factor = min(1920 / image.width(), 1080 / image.height())
+                factor = min(canvas_w / image.width(), canvas_h / image.height())
                 width, height = image.width() * factor, image.height() * factor
-                painter.drawImage(QRectF((1920 - width) / 2, (1080 - height) / 2, width, height), image)
+                painter.drawImage(
+                    QRectF((canvas_w - width) / 2.0, (canvas_h - height) / 2.0, width, height),
+                    image,
+                )
         defaults = {"left": (480, 1), "center": (960, 2), "right": (1440, 3)}
         highlight_speaker = bool(display.get("highlight_speaker", True))
+        slot_order = list(defaults)
         sprites = self.presentation.get("sprites", {})
         ordered = sorted(
             sprites.items(),
             key=lambda pair: (
-                (pair[1].get("placement") or {}).get("z", defaults[pair[0]][1]),
-                list(defaults).index(pair[0]),
+                (pair[1].get("placement") or {}).get("z", defaults.get(pair[0], (960, 2))[1]),
+                slot_order.index(pair[0]) if pair[0] in slot_order else 99,
             ),
         )
+        ref_h = min(canvas_h * 0.8, canvas_w * 1.1)
         for slot, sprite in ordered:
             if sprite["asset_id"] not in self.assets:
                 continue
@@ -237,14 +288,20 @@ class Stage(QWidget):
                 highlight_speaker=highlight_speaker,
             )
             placement = sprite.get("placement") or {}
-            factor = (864 / image.height()) * placement.get("scale_pct", 100) / 100
+            factor = (ref_h / image.height()) * placement.get("scale_pct", 100) / 100.0
             width, height = image.width() * factor, image.height() * factor
-            x = placement.get("x", defaults[slot][0])
-            y = placement.get("y", 1040)
+            default_x = defaults.get(slot, (960, 2))[0]
+            x = (float(placement.get("x", default_x)) / 1920.0) * canvas_w
+            y = (float(placement.get("y", 1040)) / 1080.0) * canvas_h
             painter.save()
             if dimmed:
-                painter.setOpacity(0.68)
-            painter.drawImage(QRectF(x - width / 2, y - height, width, height), image)
+                paint_dimmed_sprite(
+                    painter,
+                    QRectF(x - width / 2.0, y - height, width, height),
+                    image,
+                )
+            else:
+                painter.drawImage(QRectF(x - width / 2.0, y - height, width, height), image)
             painter.restore()
         painter.restore()
 
@@ -252,6 +309,7 @@ class Stage(QWidget):
         paint_particles(painter, stage_rect, self.presentation.get("particle"), time_sec=self._time_sec)
         paint_vignette(painter, stage_rect, vignette_pct)
         paint_curtain(painter, stage_rect, active_curtain, progress=curtain_progress)
+        painter.restore()
 
 
 def _theme_image(game: dict, root: Path, part: str) -> QImage:
@@ -341,17 +399,18 @@ class PlayerWindow(QMainWindow):
         auto_start: bool = False,
         *,
         autosave: bool = True,
+        initial_presentation: dict | None = None,
     ):
         super().__init__()
         self.game = game
         self.root = root
         self.start_node_id = start_node_id
         self.initial_variables = initial_variables
+        self.initial_presentation = initial_presentation
         self.autosave = autosave
         self.engine: StoryEngine | None = None
         window_title = (game.get("display") or {}).get("window_title") or game["title"]
         self.setWindowTitle(window_title)
-        self.resize(1200, 720)
         self.assets = {asset["id"]: asset for asset in game["assets"]}
         self.characters = {character["id"]: character["name"] for character in game["characters"]}
         self.pages = QStackedWidget()
@@ -396,9 +455,24 @@ class PlayerWindow(QMainWindow):
         self.stage.clicked.connect(self.advance)
         story_layout.addWidget(self.stage, 1)
 
-        # Visual-novel overlay directly on top of the full-window 16:9 Stage
-        overlay = QVBoxLayout(self.stage)
-        overlay.setContentsMargins(36, 24, 36, 20)
+        cw, ch = self.stage.canvas_dimensions()
+        is_portrait = ch > cw
+        if is_portrait:
+            max_w, max_h = 900.0, 820.0
+        else:
+            max_w, max_h = 1200.0, 720.0
+        init_scale = min(max_w / cw, max_h / ch)
+        self.resize(max(360, int(round(cw * init_scale))), max(360, int(round(ch * init_scale))))
+
+        # Visual-novel overlay constrained cleanly inside the active canvas_rect
+        self.overlay_container = QWidget(self.stage)
+        self.overlay_container.setObjectName("stageOverlay")
+        self.overlay_container.setStyleSheet("#stageOverlay { background: transparent; }")
+        overlay = QVBoxLayout(self.overlay_container)
+        if is_portrait:
+            overlay.setContentsMargins(14, 14, 14, 14)
+        else:
+            overlay.setContentsMargins(36, 24, 36, 20)
         overlay.setSpacing(12)
         overlay.addStretch(3)
 
@@ -416,9 +490,12 @@ class PlayerWindow(QMainWindow):
 
         self.dialogue_panel = ThemedFrame(game, root, "dialogue")
         self.dialogue_panel.clicked.connect(self.advance)
-        self.dialogue_panel.setMinimumHeight(185)
+        self.dialogue_panel.setMinimumHeight(170 if is_portrait else 185)
         dialogue_layout = QVBoxLayout(self.dialogue_panel)
-        dialogue_layout.setContentsMargins(24, 16, 24, 12)
+        if is_portrait:
+            dialogue_layout.setContentsMargins(14, 12, 14, 10)
+        else:
+            dialogue_layout.setContentsMargins(24, 16, 24, 12)
         dialogue_layout.setSpacing(6)
         self.speaker = QLabel()
         self.speaker.setTextFormat(Qt.TextFormat.PlainText)
@@ -427,41 +504,78 @@ class PlayerWindow(QMainWindow):
         self.text.setTextFormat(Qt.TextFormat.PlainText)
         self.text.setWordWrap(True)
         self.text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self.text.setMinimumHeight(86)
+        self.text.setMinimumHeight(76 if is_portrait else 86)
         dialogue_layout.addWidget(self.text, 1)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addStretch()
         self.mode_buttons = {}
-        for mode, label in (("auto", "自动"), ("skip", "快进")):
-            button = ThemedButton(label, game, root, "menu")
-            button.setFixedSize(92, 32)
-            button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
-            self.mode_buttons[mode] = button
-            actions.addWidget(button)
-        backlog_button = ThemedButton("回看", game, root, "menu")
-        backlog_button.setFixedSize(82, 32)
-        backlog_button.clicked.connect(self.show_backlog)
-        actions.addWidget(backlog_button)
-        self.advance_button = ThemedButton("继续", game, root, "menu")
-        self.advance_button.setFixedSize(92, 32)
-        self.advance_button.clicked.connect(self.advance)
-        actions.addWidget(self.advance_button)
-        self.save_button = ThemedButton("保存", game, root, "menu")
-        self.save_button.setFixedSize(82, 32)
-        self.save_button.clicked.connect(self.show_save_menu)
-        actions.addWidget(self.save_button)
-        load_button = ThemedButton("读取", game, root, "menu")
-        load_button.setFixedSize(82, 32)
-        load_button.clicked.connect(self.show_load_menu)
-        actions.addWidget(load_button)
-        title_button = ThemedButton("返回标题", game, root, "menu")
-        title_button.setFixedSize(112, 32)
-        title_button.clicked.connect(self.return_to_title)
-        actions.addWidget(title_button)
-        dialogue_layout.addLayout(actions)
+        if is_portrait:
+            row1 = QHBoxLayout()
+            row1.setSpacing(6)
+            row1.addStretch()
+            for mode, label in (("auto", "自动"), ("skip", "快进")):
+                button = ThemedButton(label, game, root, "menu")
+                button.setFixedSize(76, 30)
+                button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
+                self.mode_buttons[mode] = button
+                row1.addWidget(button)
+            backlog_button = ThemedButton("回看", game, root, "menu")
+            backlog_button.setFixedSize(68, 30)
+            backlog_button.clicked.connect(self.show_backlog)
+            row1.addWidget(backlog_button)
+            self.advance_button = ThemedButton("继续", game, root, "menu")
+            self.advance_button.setFixedSize(76, 30)
+            self.advance_button.clicked.connect(self.advance)
+            row1.addWidget(self.advance_button)
+            row2 = QHBoxLayout()
+            row2.setSpacing(6)
+            row2.addStretch()
+            self.save_button = ThemedButton("保存", game, root, "menu")
+            self.save_button.setFixedSize(72, 30)
+            self.save_button.clicked.connect(self.show_save_menu)
+            row2.addWidget(self.save_button)
+            load_button = ThemedButton("读取", game, root, "menu")
+            load_button.setFixedSize(72, 30)
+            load_button.clicked.connect(self.show_load_menu)
+            row2.addWidget(load_button)
+            title_button = ThemedButton("返回标题", game, root, "menu")
+            title_button.setFixedSize(96, 30)
+            title_button.clicked.connect(self.return_to_title)
+            row2.addWidget(title_button)
+            dialogue_layout.addLayout(row1)
+            dialogue_layout.addLayout(row2)
+        else:
+            actions = QHBoxLayout()
+            actions.setSpacing(8)
+            actions.addStretch()
+            for mode, label in (("auto", "自动"), ("skip", "快进")):
+                button = ThemedButton(label, game, root, "menu")
+                button.setFixedSize(92, 32)
+                button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
+                self.mode_buttons[mode] = button
+                actions.addWidget(button)
+            backlog_button = ThemedButton("回看", game, root, "menu")
+            backlog_button.setFixedSize(82, 32)
+            backlog_button.clicked.connect(self.show_backlog)
+            actions.addWidget(backlog_button)
+            self.advance_button = ThemedButton("继续", game, root, "menu")
+            self.advance_button.setFixedSize(92, 32)
+            self.advance_button.clicked.connect(self.advance)
+            actions.addWidget(self.advance_button)
+            self.save_button = ThemedButton("保存", game, root, "menu")
+            self.save_button.setFixedSize(82, 32)
+            self.save_button.clicked.connect(self.show_save_menu)
+            actions.addWidget(self.save_button)
+            load_button = ThemedButton("读取", game, root, "menu")
+            load_button.setFixedSize(82, 32)
+            load_button.clicked.connect(self.show_load_menu)
+            actions.addWidget(load_button)
+            title_button = ThemedButton("返回标题", game, root, "menu")
+            title_button.setFixedSize(112, 32)
+            title_button.clicked.connect(self.return_to_title)
+            actions.addWidget(title_button)
+            dialogue_layout.addLayout(actions)
         overlay.addWidget(self.dialogue_panel)
+        self.stage.set_overlay_widget(self.overlay_container)
         self.pages.addWidget(story)
 
         self.video = QVideoWidget()
@@ -494,6 +608,8 @@ class PlayerWindow(QMainWindow):
         self._wait_timer.setSingleShot(True)
         self._wait_timer.timeout.connect(self._on_wait_finished)
         self._pending_wait_ms = 0
+        self._command_queue: deque[dict] = deque()
+        self._pending_reveal_immediately = False
         self.revealed = 0
         self.current_text = ""
         self.current_rich_spans: list[RichSpan] = []
@@ -518,7 +634,8 @@ class PlayerWindow(QMainWindow):
     def dialogue_page_capacity(self) -> int:
         """Return max visible graphemes per page, bounded by 80 and dialog box capacity."""
         font_size = self.game["theme"]["dialogue"]["font_size_px"]
-        width = max(self.text.width(), self.width() - 60, 320)
+        canvas_w = int(self.stage.canvas_rect().width())
+        width = max(self.text.width(), canvas_w - 48, 240)
         height = max(self.text.height(), self.text.minimumHeight(), 100)
         font = self.text.font()
         font.setPixelSize(font_size)
@@ -544,6 +661,7 @@ class PlayerWindow(QMainWindow):
             self.game,
             start_node_id=self.start_node_id,
             initial_variables=self.initial_variables,
+            initial_presentation=self.initial_presentation,
         )
         self.pages.setCurrentIndex(1)
         self.refresh()
@@ -559,6 +677,9 @@ class PlayerWindow(QMainWindow):
         self._effect_timer.stop()
         self._wait_timer.stop()
         self._pending_wait_ms = 0
+        self._command_queue.clear()
+        self._pending_reveal_immediately = False
+        self.overlay_container.setVisible(True)
         self.stage.reset_effects()
         for player in (self.bgm, self.voice, self.credits):
             if player is not None:
@@ -604,17 +725,26 @@ class PlayerWindow(QMainWindow):
         except (OSError, ValueError, KeyError) as error:
             self.statusBar().showMessage(f"自动存档失败：{error}", 5000)
 
+    def _sync_overlay_visibility(self):
+        curtain = self.stage.presentation.get("curtain")
+        resting_fullscreen = isinstance(curtain, dict) and curtain.get("mode") == "fullscreen"
+        anim_fullscreen = (
+            self.stage._curtain_duration_ms > 0
+            and isinstance(self.stage._curtain_cfg, dict)
+            and self.stage._curtain_cfg.get("mode") == "fullscreen"
+            and self.stage._curtain_action in {"close", "close_open"}
+        )
+        self.overlay_container.setVisible(not (resting_fullscreen or anim_fullscreen))
+
     def _on_effect_tick(self):
-        if not self.stage.tick_animation(33):
+        still_running = self.stage.tick_animation(33)
+        self._sync_overlay_visibility()
+        if not still_running:
             self._effect_timer.stop()
 
     def _on_wait_finished(self):
         self._pending_wait_ms = 0
-        if self.engine is None or self.engine.phase != "waiting_advance":
-            return
-        boundaries = grapheme_ends(self.current_text)
-        if self.revealed < len(boundaries) and not self.timer.isActive():
-            self.timer.start()
+        self._drain_command_queue()
 
     def _set_dialogue_reveal(self, revealed_count: int) -> None:
         if revealed_count <= 0 or not self.current_text:
@@ -632,12 +762,23 @@ class PlayerWindow(QMainWindow):
             self.text.setText(self.current_text[:cut])
 
     def advance(self):
-        if self.engine is None or self.engine.phase != "waiting_advance":
+        if self.engine is None:
             return
-        self.set_mode(None)
-        if self._wait_timer.isActive():
+        if self._wait_timer.isActive() or self._command_queue:
+            self.set_mode(None)
             self._wait_timer.stop()
             self._pending_wait_ms = 0
+            self._flush_command_queue(reveal_immediately=False)
+            if self.engine.phase == "waiting_advance":
+                clusters = grapheme_ends(self.current_text)
+                if self.revealed < len(clusters):
+                    self.revealed = len(clusters)
+                    self.timer.stop()
+                    self._set_dialogue_reveal(self.revealed)
+            return
+        if self.engine.phase != "waiting_advance":
+            return
+        self.set_mode(None)
         clusters = grapheme_ends(self.current_text)
         if self.revealed < len(clusters):
             self.revealed = len(clusters)
@@ -723,15 +864,233 @@ class PlayerWindow(QMainWindow):
             self.timer.stop()
         self._set_dialogue_reveal(self.revealed)
 
+    def _clear_choice_buttons(self):
+        while self.choice_layout.count():
+            item = self.choice_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.choice_area.hide()
+
+    def _prepare_stage_for_engine(self):
+        if self.engine is None:
+            return
+        phase = self.engine.phase
+        if phase == "waiting_advance":
+            item = self.engine.nodes[self.engine.node_id]["items"][self.engine.item_index]
+            self.stage.active_character_id = (
+                item.get("character_id") if item.get("type") == "dialogue" else None
+            )
+            self.speaker.setText(self.characters.get(item.get("character_id"), ""))
+        else:
+            self.stage.active_character_id = None
+            self.speaker.clear()
+        self.text.clear()
+        self._clear_choice_buttons()
+
     def refresh(self, reveal_immediately: bool = False):
         if self.engine is None:
             return
-        self.play_commands()
-        self.stage.presentation = self.engine.presentation
-        phase = self.engine.phase
+        prev_effects = {
+            key: deepcopy(self.stage.presentation[key])
+            for key in ("curtain", "camera", "particle", "filter")
+            if key in self.stage.presentation
+        }
+        next_pres = deepcopy(self.engine.presentation)
+        for key in ("curtain", "camera", "particle", "filter"):
+            if key in prev_effects:
+                next_pres[key] = prev_effects[key]
+            else:
+                next_pres.pop(key, None)
+        self.stage.presentation = next_pres
+
         self.timer.stop()
         self.mode_timer.stop()
         self._wait_timer.stop()
+        self._pending_wait_ms = 0
+        self._command_queue.extend(self.engine.take_commands())
+        self._pending_reveal_immediately = bool(reveal_immediately)
+        self._prepare_stage_for_engine()
+        if reveal_immediately and (
+            self.mode == "skip" or not any(c["type"] == "wait" for c in self._command_queue)
+        ):
+            self._flush_command_queue(reveal_immediately=True)
+        else:
+            self._drain_command_queue()
+
+    def _asset_label(self, asset_id: str | None) -> str:
+        if asset_id and asset_id in self.assets:
+            return self.assets[asset_id]["path"]
+        return asset_id or "未知素材"
+
+    def _execute_command(self, command: dict, *, instant: bool = False) -> int:
+        kind = command["type"]
+        if kind == "play_bgm":
+            self.current_bgm_asset_id = command["asset_id"]
+            self.bgm.setSource(self.asset_url(command["asset_id"]))
+            self.bgm.setLoops(
+                QMediaPlayer.Loops.Infinite if command["loop"] else QMediaPlayer.Loops.Once
+            )
+            self.bgm.audioOutput().setVolume(command["volume_pct"] / 100)
+            self.bgm.play()
+        elif kind == "stop_bgm":
+            self.current_bgm_asset_id = None
+            self.bgm.stop()
+        elif kind == "play_voice":
+            if self.mode != "skip":
+                if self.voice is None:
+                    self.voice = QMediaPlayer(self)
+                    self.voice.setAudioOutput(QAudioOutput(self.voice))
+                    self.voice.errorOccurred.connect(self.voice_error)
+                self.voice.setSource(self.asset_url(command["asset_id"]))
+                self.voice.play()
+        elif kind == "stop_voice":
+            if self.voice is not None:
+                self.voice.stop()
+        elif kind == "play_sfx":
+            asset_id = command["asset_id"]
+            effect = QMediaPlayer(self)
+            output = QAudioOutput(effect)
+            output.setVolume(command["volume_pct"] / 100)
+            effect.setAudioOutput(output)
+            effect.setSource(self.asset_url(asset_id))
+            self.effects.append(effect)
+            effect.mediaStatusChanged.connect(
+                lambda status, player=effect: self.remove_effect(player, status)
+            )
+            effect.errorOccurred.connect(
+                lambda err, detail, aid=asset_id: self.sfx_error(aid, detail)
+            )
+            effect.play()
+        elif kind == "play_credits":
+            self.bgm.stop()
+            self.current_bgm_asset_id = None
+            self.current_credits_asset_id = command["asset_id"]
+            self.credits.setSource(self.asset_url(command["asset_id"]))
+            self.pages.setCurrentWidget(self.video)
+            self.credits.play()
+        elif kind == "curtain":
+            action = command.get("action", "close")
+            if action == "close":
+                self.stage.presentation["curtain"] = {k: v for k, v in command.items() if k != "type"}
+            else:
+                self.stage.presentation.pop("curtain", None)
+            dur = 0 if instant else int(command.get("duration_ms", 0))
+            if instant:
+                self.stage._curtain_cfg = None
+                self.stage._curtain_duration_ms = 0
+            else:
+                self.stage.start_curtain_anim(command)
+                if not self._effect_timer.isActive() and dur > 0:
+                    self._effect_timer.start()
+            if (
+                dur > 0
+                and self.mode != "skip"
+                and (
+                    action == "close_open"
+                    or any(c["type"] in {"curtain", "wait"} for c in self._command_queue)
+                    or (
+                        not self._command_queue
+                        and self.engine is not None
+                        and self.engine.phase == "waiting_choice"
+                        and command.get("mode") == "fullscreen"
+                    )
+                )
+            ):
+                return dur
+        elif kind == "camera":
+            prev_cam = deepcopy(self.stage.presentation.get("camera"))
+            target_cam = resting_camera_state(command)
+            if target_cam is None:
+                self.stage.presentation.pop("camera", None)
+            else:
+                self.stage.presentation["camera"] = target_cam
+            dur = int(command.get("duration_ms", 500))
+            shake = int(command.get("shake_intensity", 0))
+            if instant:
+                self.stage._cam_from = None
+                self.stage._cam_to = None
+                self.stage._cam_duration_ms = 0
+                self.stage._cam_shake = 0
+            else:
+                self.stage.start_camera_anim(prev_cam, target_cam, dur, shake)
+                if not self._effect_timer.isActive() and self.stage.needs_animation():
+                    self._effect_timer.start()
+            if (
+                not instant
+                and dur > 0
+                and self.mode != "skip"
+                and any(c["type"] in {"camera", "reset_camera"} for c in self._command_queue)
+            ):
+                return dur
+        elif kind == "reset_camera":
+            prev_cam = deepcopy(self.stage.presentation.get("camera"))
+            self.stage.presentation.pop("camera", None)
+            dur = int(command.get("duration_ms", 400))
+            if instant:
+                self.stage._cam_from = None
+                self.stage._cam_to = None
+                self.stage._cam_duration_ms = 0
+                self.stage._cam_shake = 0
+            else:
+                self.stage.start_camera_anim(prev_cam, None, dur, 0)
+                if not self._effect_timer.isActive() and self.stage.needs_animation():
+                    self._effect_timer.start()
+            if (
+                not instant
+                and dur > 0
+                and self.mode != "skip"
+                and any(c["type"] in {"camera", "reset_camera"} for c in self._command_queue)
+            ):
+                return dur
+        elif kind == "particle":
+            if command.get("preset", "none") == "none":
+                self.stage.presentation.pop("particle", None)
+            else:
+                self.stage.presentation["particle"] = {k: v for k, v in command.items() if k != "type"}
+            if not instant and not self._effect_timer.isActive() and command.get("preset", "none") != "none":
+                self._effect_timer.start()
+        elif kind == "filter":
+            if command.get("preset", "none") == "none":
+                self.stage.presentation.pop("filter", None)
+            else:
+                self.stage.presentation["filter"] = {k: v for k, v in command.items() if k != "type"}
+        elif kind == "wait":
+            dur = int(command.get("duration_ms", 500))
+            if not instant and dur > 0 and self.mode != "skip":
+                return dur
+        return 0
+
+    def _drain_command_queue(self):
+        if self.engine is None:
+            return
+        while self._command_queue:
+            cmd = self._command_queue.popleft()
+            delay_ms = self._execute_command(cmd, instant=False)
+            if delay_ms > 0:
+                self._pending_wait_ms = delay_ms
+                self.stage.update()
+                self._sync_overlay_visibility()
+                self._wait_timer.start(delay_ms)
+                return
+        self._finalize_refresh_ui(reveal_immediately=self._pending_reveal_immediately)
+
+    def _flush_command_queue(self, *, reveal_immediately: bool = False):
+        if self.engine is None:
+            return
+        self._wait_timer.stop()
+        self._pending_wait_ms = 0
+        while self._command_queue:
+            cmd = self._command_queue.popleft()
+            self._execute_command(cmd, instant=True)
+        self._finalize_refresh_ui(reveal_immediately=reveal_immediately)
+
+    def _finalize_refresh_ui(self, *, reveal_immediately: bool = False):
+        if self.engine is None:
+            return
+        self.stage.presentation = deepcopy(self.engine.presentation)
+        phase = self.engine.phase
+        self.timer.stop()
+        self.mode_timer.stop()
         if phase != "waiting_advance":
             self.set_mode(None)
         for button in self.mode_buttons.values():
@@ -748,21 +1107,13 @@ class PlayerWindow(QMainWindow):
                 self.engine.current_page_rich(max_chars=self.dialogue_page_capacity())
             )
             if reveal_immediately:
-                self._pending_wait_ms = 0
                 self.revealed = len(grapheme_ends(self.current_text))
                 self._set_dialogue_reveal(self.revealed)
-            elif self._pending_wait_ms > 0:
-                self.revealed = 0
-                self._set_dialogue_reveal(0)
-                wait_ms = self._pending_wait_ms
-                self._pending_wait_ms = 0
-                self._wait_timer.start(wait_ms)
             else:
                 self.revealed = 0
                 self._set_dialogue_reveal(0)
                 self.timer.start()
         else:
-            self._pending_wait_ms = 0
             self.current_text = ""
             self.current_rich_spans = []
             self.current_page_has_rich = False
@@ -775,13 +1126,11 @@ class PlayerWindow(QMainWindow):
                 self.text.setText("已到达当前分支终点（该节点未设为结局，可返回标题）")
             else:
                 self.text.setText("")
+        self._sync_overlay_visibility()
         self.stage.update()
         if self.stage.needs_animation() and not self._effect_timer.isActive():
             self._effect_timer.start()
-        while self.choice_layout.count():
-            item = self.choice_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        self._clear_choice_buttons()
         if phase in {"waiting_choice", "stalled"}:
             choices = self.engine.nodes[self.engine.node_id].get("choices", [])
             for choice in choices:
@@ -791,96 +1140,13 @@ class PlayerWindow(QMainWindow):
                 )
                 self.choice_layout.addWidget(button)
             self.choice_area.setVisible(bool(choices))
-        else:
-            self.choice_area.hide()
         if phase == "finished":
             self.text.setText("故事结束，可返回标题")
         self.schedule_advance()
 
-    def _asset_label(self, asset_id: str | None) -> str:
-        if asset_id and asset_id in self.assets:
-            return self.assets[asset_id]["path"]
-        return asset_id or "未知素材"
-
     def play_commands(self):
-        last_cam = deepcopy(self.stage.presentation.get("camera"))
-        for command in self.engine.take_commands():
-            kind = command["type"]
-            if kind == "play_bgm":
-                self.current_bgm_asset_id = command["asset_id"]
-                self.bgm.setSource(self.asset_url(command["asset_id"]))
-                self.bgm.setLoops(
-                    QMediaPlayer.Loops.Infinite if command["loop"] else QMediaPlayer.Loops.Once
-                )
-                self.bgm.audioOutput().setVolume(command["volume_pct"] / 100)
-                self.bgm.play()
-            elif kind == "stop_bgm":
-                self.current_bgm_asset_id = None
-                self.bgm.stop()
-            elif kind == "play_voice":
-                if self.mode != "skip":
-                    if self.voice is None:
-                        self.voice = QMediaPlayer(self)
-                        self.voice.setAudioOutput(QAudioOutput(self.voice))
-                        self.voice.errorOccurred.connect(self.voice_error)
-                    self.voice.setSource(self.asset_url(command["asset_id"]))
-                    self.voice.play()
-            elif kind == "stop_voice":
-                if self.voice is not None:
-                    self.voice.stop()
-            elif kind == "play_sfx":
-                asset_id = command["asset_id"]
-                effect = QMediaPlayer(self)
-                output = QAudioOutput(effect)
-                output.setVolume(command["volume_pct"] / 100)
-                effect.setAudioOutput(output)
-                effect.setSource(self.asset_url(asset_id))
-                self.effects.append(effect)
-                effect.mediaStatusChanged.connect(
-                    lambda status, player=effect: self.remove_effect(player, status)
-                )
-                effect.errorOccurred.connect(
-                    lambda err, detail, aid=asset_id: self.sfx_error(aid, detail)
-                )
-                effect.play()
-            elif kind == "play_credits":
-                self.bgm.stop()
-                self.current_bgm_asset_id = None
-                self.current_credits_asset_id = command["asset_id"]
-                self.credits.setSource(self.asset_url(command["asset_id"]))
-                self.pages.setCurrentWidget(self.video)
-                self.credits.play()
-            elif kind == "curtain":
-                self.stage.start_curtain_anim(command)
-                if not self._effect_timer.isActive() and command.get("duration_ms", 0) > 0:
-                    self._effect_timer.start()
-            elif kind == "camera":
-                target_cam = {k: v for k, v in command.items() if k != "type"}
-                self.stage.start_camera_anim(
-                    last_cam,
-                    target_cam,
-                    int(command.get("duration_ms", 500)),
-                    int(command.get("shake_intensity", 0)),
-                )
-                last_cam = {**target_cam, "shake_intensity": 0}
-                if not self._effect_timer.isActive() and self.stage.needs_animation():
-                    self._effect_timer.start()
-            elif kind == "reset_camera":
-                self.stage.start_camera_anim(
-                    last_cam,
-                    None,
-                    int(command.get("duration_ms", 400)),
-                    0,
-                )
-                last_cam = None
-                if not self._effect_timer.isActive() and self.stage.needs_animation():
-                    self._effect_timer.start()
-            elif kind == "particle":
-                if not self._effect_timer.isActive() and command.get("preset", "none") != "none":
-                    self._effect_timer.start()
-            elif kind == "wait":
-                if self.mode != "skip":
-                    self._pending_wait_ms += int(command.get("duration_ms", 500))
+        self._command_queue.extend(self.engine.take_commands())
+        self._drain_command_queue()
 
     def remove_effect(self, player: QMediaPlayer, status):
         if status in {QMediaPlayer.MediaStatus.EndOfMedia, QMediaPlayer.MediaStatus.InvalidMedia}:

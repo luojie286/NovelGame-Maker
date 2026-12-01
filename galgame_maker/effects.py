@@ -121,7 +121,7 @@ def normalize_camera(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_particle(item: dict[str, Any]) -> dict[str, Any]:
-    preset = item.get("preset", "snow")
+    preset = item.get("preset", "none")
     if preset not in PARTICLE_PRESETS:
         preset = "none"
     return {
@@ -160,6 +160,30 @@ def is_identity_camera(camera: dict[str, Any] | None) -> bool:
         and int(camera.get("shake_intensity", 0)) == 0
         and int(camera.get("vignette_pct", 0)) == 0
     )
+
+
+def resting_camera_state(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize camera fields and strip transient shake; return None for identity camera."""
+    state = normalize_camera(item)
+    resting = {**state, "shake_intensity": 0}
+    if is_identity_camera(resting):
+        return None
+    return resting
+
+
+def apply_curtain_state(
+    prev_curtain: dict[str, Any] | None,
+    item: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Compute next resting curtain state and command payload, inheriting mode/color on open."""
+    state = normalize_curtain(item)
+    if state["action"] == "open" and isinstance(prev_curtain, dict):
+        if "mode" not in item and prev_curtain.get("mode") in CURTAIN_MODES:
+            state["mode"] = prev_curtain["mode"]
+        if "color" not in item and isinstance(prev_curtain.get("color"), str):
+            state["color"] = _normalize_hex_color(prev_curtain["color"], state["color"])
+    resting = dict(state) if state["action"] == "close" else None
+    return resting, state
 
 
 def format_performance_summary(item: dict[str, Any]) -> str:

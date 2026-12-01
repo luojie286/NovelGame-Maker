@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,7 @@ from .editing import ProjectEditor
 # Matches "角色名：对白" or "角色名: 对白" (Chinese or ASCII colon).
 # Leading colon "：旁白" or ": 旁白" explicitly denotes narration.
 _SPEAKER_LINE_RE = re.compile(r"^([^:：\r\n]{0,32})[:：]\s*(.+)$")
+_NARRATION_PREFIXES = {"旁白", "时间", "地点", "注", "备注", "提示", "场景"}
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,8 @@ def parse_quick_script(
                 continue
             if not speaker or speaker == "旁白":
                 parsed.append(ParsedScriptLine("narration", None, None, body))
+            elif speaker in _NARRATION_PREFIXES and speaker not in char_by_name:
+                parsed.append(ParsedScriptLine("narration", None, None, line))
             else:
                 parsed.append(
                     ParsedScriptLine(
@@ -137,17 +141,22 @@ def _fingerprint(data: dict[str, Any]) -> str:
 class UndoHistory:
     """Bounded snapshot-based Undo/Redo history for visual-novel project editing."""
 
-    def __init__(self, limit: int = 60):
+    def __init__(self, limit: int = 60, coalesce_window_sec: float = 1.5):
         self.limit = max(2, int(limit))
+        self.coalesce_window_sec = max(0.0, float(coalesce_window_sec))
         self._past: list[tuple[str, dict[str, Any]]] = []
         self._future: list[tuple[str, dict[str, Any]]] = []
         self._current_fp: str | None = None
         self._current_snapshot: dict[str, Any] | None = None
+        self._last_coalesce_key: str | None = None
+        self._last_record_ts: float = 0.0
 
     def reset(self, project: dict[str, Any] | None) -> None:
         """Initialize history from a freshly loaded/restored project."""
         self._past.clear()
         self._future.clear()
+        self._last_coalesce_key = None
+        self._last_record_ts = 0.0
         if project is None:
             self._current_fp = None
             self._current_snapshot = None
@@ -155,22 +164,38 @@ class UndoHistory:
             self._current_fp = _fingerprint(project)
             self._current_snapshot = deepcopy(project)
 
-    def record(self, project: dict[str, Any]) -> bool:
+    def record(self, project: dict[str, Any], *, coalesce_key: str | None = None) -> bool:
         """Record a new project state after an edit. Returns True if state changed."""
         fp = _fingerprint(project)
+        now = time.monotonic()
         if self._current_fp is None:
             self._current_fp = fp
             self._current_snapshot = deepcopy(project)
+            self._last_coalesce_key = coalesce_key
+            self._last_record_ts = now
             return False
         if fp == self._current_fp:
             return False
         assert self._current_snapshot is not None
+        if (
+            coalesce_key is not None
+            and coalesce_key == self._last_coalesce_key
+            and self._past
+            and not self._future
+            and (now - self._last_record_ts) <= self.coalesce_window_sec
+        ):
+            self._current_fp = fp
+            self._current_snapshot = deepcopy(project)
+            self._last_record_ts = now
+            return True
         self._past.append((self._current_fp, self._current_snapshot))
         if len(self._past) > self.limit:
             self._past.pop(0)
         self._future.clear()
         self._current_fp = fp
         self._current_snapshot = deepcopy(project)
+        self._last_coalesce_key = coalesce_key
+        self._last_record_ts = now
         return True
 
     @property
@@ -189,6 +214,7 @@ class UndoHistory:
         prev_fp, prev_snap = self._past.pop()
         self._current_fp = prev_fp
         self._current_snapshot = prev_snap
+        self._last_coalesce_key = None
         return deepcopy(prev_snap)
 
     def redo(self) -> dict[str, Any] | None:
@@ -199,4 +225,5 @@ class UndoHistory:
         next_fp, next_snap = self._future.pop()
         self._current_fp = next_fp
         self._current_snapshot = next_snap
+        self._last_coalesce_key = None
         return deepcopy(next_snap)

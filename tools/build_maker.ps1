@@ -22,6 +22,7 @@ try {
     $pythonExe = (Get-Command $Python).Source
     $buildRoot = Join-Path $root "build/maker"
     $playerBundle = (Resolve-Path "dist/GalGamePlayer").Path
+    $exampleStory = (Resolve-Path "examples/short_story").Path
     $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $buildRoot "pyinstaller-cache"
     $arguments = @(
@@ -29,7 +30,8 @@ try {
         "--name", "GalGameMaker", "--specpath", $buildRoot,
         "--workpath", $buildRoot, "--distpath", (Join-Path $root "dist"),
         "--collect-binaries", "z3",
-        "--add-data", "${playerBundle}:player_bundle"
+        "--add-data", "${playerBundle}:player_bundle",
+        "--add-data", "${exampleStory}:examples/short_story"
     )
     $arguments += $ffmpegBundle
     $arguments += "maker_main.py"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -189,6 +190,10 @@ def scan_workspace_projects(workspace_dir: Path | str | None) -> list[dict[str, 
 
 def example_story_path() -> Path:
     """Return the repository's bundled example project directory."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        frozen_dir = Path(sys._MEIPASS) / "examples" / "short_story"
+        if frozen_dir.exists():
+            return frozen_dir
     return Path(__file__).resolve().parent.parent / "examples" / "short_story"
 
 
@@ -379,15 +384,21 @@ def create_project_from_template(
     cleaned_title = title.strip()
     if not cleaned_title:
         raise ValueError("作品标题不能为空")
-    if target.exists() and any(target.iterdir()):
-        raise FileExistsError(f"project directory is not empty: {target}")
+    if target.exists():
+        if not target.is_dir():
+            raise FileExistsError(f"target path exists and is not a directory: {target}")
+        if any(target.iterdir()):
+            raise FileExistsError(f"project directory is not empty: {target}")
 
-    if template_id == "blank":
-        return _create_blank_project(target, cleaned_title, settings=settings)
+    existed_before = target.exists()
+    try:
+        if template_id == "blank":
+            return _create_blank_project(target, cleaned_title, settings=settings)
 
-    if template_id == "short_story":
-        example_root = example_story_path()
-        if (example_root / "project.json").is_file():
+        if template_id == "short_story":
+            example_root = example_story_path()
+            if not (example_root / "project.json").is_file():
+                raise FileNotFoundError(f"built-in example project not found: {example_root}")
             target.mkdir(parents=True, exist_ok=True)
             shutil.copytree(
                 example_root,
@@ -402,9 +413,12 @@ def create_project_from_template(
                 project["settings"] = dict(settings)
             save_project(target, project)
             return project
-        return _create_branching_starter(target, cleaned_title, settings=settings)
 
-    if template_id == "branching_starter":
-        return _create_branching_starter(target, cleaned_title, settings=settings)
+        if template_id == "branching_starter":
+            return _create_branching_starter(target, cleaned_title, settings=settings)
 
-    raise ValueError(f"unknown project template: {template_id}")
+        raise ValueError(f"unknown project template: {template_id}")
+    except Exception:
+        if not existed_before and target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        raise

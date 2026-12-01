@@ -165,6 +165,8 @@ class ItemPropertyInspector(QFrame):
         self._variables: list[dict[str, Any]] = []
         self._root: Path | None = None
         self._loading = False
+        self.last_change_key: str | None = None
+        self._thumb_cache: dict[tuple[str, str, int, int], QPixmap] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 8, 10, 8)
@@ -655,25 +657,34 @@ class ItemPropertyInspector(QFrame):
         if self.stack.currentIndex() == 1:
             self.text_edit.setFocus()
 
+    def clear_cache(self) -> None:
+        self._thumb_cache.clear()
+
     def _load_thumb_pixmap(self, asset_id: str | None, width: int, height: int) -> QPixmap:
         if not asset_id or self._root is None:
             return QPixmap()
         asset = self._assets.get(asset_id)
         if not asset:
             return QPixmap()
+        cache_key = (asset_id, str(asset.get("sha256", "")), width, height)
+        if cache_key in self._thumb_cache:
+            return self._thumb_cache[cache_key]
         try:
             path = resolve_asset_path(self._root, asset["path"])
             pix = QPixmap(str(path))
             if pix.isNull():
-                return QPixmap()
-            return pix.scaled(
-                width,
-                height,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+                result = QPixmap()
+            else:
+                result = pix.scaled(
+                    width,
+                    height,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
         except (OSError, ValueError):
-            return QPixmap()
+            result = QPixmap()
+        self._thumb_cache[cache_key] = result
+        return result
 
     def _update_text_stats(self, text: str) -> None:
         chars = len(strip_rich_tags(text))
@@ -973,6 +984,7 @@ class ItemPropertyInspector(QFrame):
             self._item["character_id"] = char_id
             self.voice_btn.setEnabled(True)
             self.voice_preview_btn.setEnabled(bool(self._item.get("voice_asset_id")))
+        self.last_change_key = None
         self.item_modified.emit(self._item["id"])
 
     def _on_text_changed(self) -> None:
@@ -984,6 +996,7 @@ class ItemPropertyInspector(QFrame):
         self._update_text_stats(new_text)
         if self._item.get("text") != new_text:
             self._item["text"] = new_text
+            self.last_change_key = f"text:{self._item['id']}"
             self.item_modified.emit(self._item["id"])
 
     def _apply_sprite_preset(self, slot: str, x: int, z: int) -> None:
@@ -1027,6 +1040,7 @@ class ItemPropertyInspector(QFrame):
             "scale_pct": self.scale_spin.value(),
             "z": self.z_spin.value(),
         }
+        self.last_change_key = f"sprite:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_audio_slider_changed(self, value: int) -> None:
@@ -1038,6 +1052,7 @@ class ItemPropertyInspector(QFrame):
         finally:
             self._loading = False
         self._item["volume_pct"] = int(value)
+        self.last_change_key = f"audio:{self._item['id']}:volume_pct"
         self.item_modified.emit(self._item["id"])
 
     def _on_audio_spin_changed(self, value: int) -> None:
@@ -1049,18 +1064,21 @@ class ItemPropertyInspector(QFrame):
         finally:
             self._loading = False
         self._item["volume_pct"] = int(value)
+        self.last_change_key = f"audio:{self._item['id']}:volume_pct"
         self.item_modified.emit(self._item["id"])
 
     def _on_audio_loop_changed(self, checked: bool) -> None:
         if self._loading or self._item is None or self._item["type"] != "play_bgm":
             return
         self._item["loop"] = bool(checked)
+        self.last_change_key = None
         self.item_modified.emit(self._item["id"])
 
     def _on_hide_slot_changed(self) -> None:
         if self._loading or self._item is None or self._item["type"] != "hide_sprite":
             return
         self._item["slot"] = self.hide_slot_combo.currentData() or "center"
+        self.last_change_key = None
         self.item_modified.emit(self._item["id"])
 
     def _sync_curtain_swatch(self, hex_color: str) -> None:
@@ -1096,6 +1114,7 @@ class ItemPropertyInspector(QFrame):
         self._item["action"] = action
         self._item["duration_ms"] = int(self.curtain_duration_spin.value())
         self._item["color"] = color
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _reset_camera_fields(self) -> None:
@@ -1124,12 +1143,14 @@ class ItemPropertyInspector(QFrame):
         self._item["shake_intensity"] = int(self.camera_shake_spin.value())
         self._item["vignette_pct"] = int(self.camera_vignette_spin.value())
         self._item["duration_ms"] = int(self.camera_duration_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_reset_camera_changed(self) -> None:
         if self._loading or self._item is None or self._item["type"] != "reset_camera":
             return
         self._item["duration_ms"] = int(self.reset_cam_duration_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_particle_changed(self) -> None:
@@ -1138,6 +1159,7 @@ class ItemPropertyInspector(QFrame):
         self._item["preset"] = self.particle_preset_combo.currentData() or "none"
         self._item["density"] = int(self.particle_density_spin.value())
         self._item["fade_ms"] = int(self.particle_fade_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_filter_changed(self) -> None:
@@ -1145,12 +1167,14 @@ class ItemPropertyInspector(QFrame):
             return
         self._item["preset"] = self.filter_preset_combo.currentData() or "none"
         self._item["intensity_pct"] = int(self.filter_intensity_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_wait_changed(self) -> None:
         if self._loading or self._item is None or self._item["type"] != "wait":
             return
         self._item["duration_ms"] = int(self.wait_duration_spin.value())
+        self.last_change_key = f"perf:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
 

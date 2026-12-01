@@ -228,8 +228,11 @@ def create_project(
     settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     root = Path(directory)
-    if root.exists() and any(root.iterdir()):
-        raise FileExistsError(f"project directory is not empty: {root}")
+    if root.exists():
+        if not root.is_dir():
+            raise FileExistsError(f"target path exists and is not a directory: {root}")
+        if any(root.iterdir()):
+            raise FileExistsError(f"project directory is not empty: {root}")
     data: dict[str, Any] = {
         "schema_version": PROJECT_VERSION,
         "project_id": new_id(),
@@ -265,6 +268,8 @@ def save_project(
     record_version: bool = False,
     version_label: str = "保存快照",
     skip_if_unchanged: bool = True,
+    max_auto_versions: int | None = None,
+    verify_existing_blobs: bool = True,
 ) -> None:
     root = Path(directory)
     if not (root / "project.json").is_file():
@@ -280,6 +285,8 @@ def save_project(
             label=version_label,
             auto=True,
             skip_if_unchanged=skip_if_unchanged,
+            max_auto_versions=max_auto_versions,
+            verify_existing_blobs=verify_existing_blobs,
         )
 
 
