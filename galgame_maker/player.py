@@ -229,12 +229,14 @@ class PlayerWindow(QMainWindow):
         auto_start: bool = False,
         *,
         autosave: bool = True,
+        initial_presentation: dict | None = None,
     ):
         super().__init__()
         self.game = game
         self.root = root
         self.start_node_id = start_node_id
         self.initial_variables = initial_variables
+        self.initial_presentation = initial_presentation
         self.autosave = autosave
         self.engine: StoryEngine | None = None
         window_title = (game.get("display") or {}).get("window_title") or game["title"]
@@ -478,6 +480,7 @@ class PlayerWindow(QMainWindow):
             self.game,
             start_node_id=self.start_node_id,
             initial_variables=self.initial_variables,
+            initial_presentation=self.initial_presentation,
         )
         self.pages.setCurrentIndex(1)
         self.refresh()

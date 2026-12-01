@@ -733,6 +733,7 @@ class MakerWindow(QMainWindow):
         self.stage_debugger = StageDebuggerPanel(self)
         self.stage_debugger.op_scrubbed.connect(self._on_debugger_op_scrubbed)
         self.stage_debugger.source_activated.connect(self.jump_to_block)
+        self.stage_debugger.edge_source_activated.connect(self.jump_to_edge_source)
         self.stage_debugger.variable_override_changed.connect(self._on_debug_variables_changed)
         self.stage_debugger.playtest_with_overrides_requested.connect(self._playtest_with_overrides)
         dbg_layout.addWidget(self.stage_debugger, 1)
@@ -805,6 +806,7 @@ class MakerWindow(QMainWindow):
         self.inspector_tabs.addTab(vars_tab, "变量与选项")
 
         edges_tab = QWidget()
+        self.edges_tab = edges_tab
         edges_layout = QVBoxLayout(edges_tab)
         self.leaf_hint = QLabel()
         self.leaf_hint.setWordWrap(True)
@@ -1022,6 +1024,10 @@ class MakerWindow(QMainWindow):
         self.live_preview_window.hide()
         self.live_preview.clear_cache()
         self.embedded_preview.clear_cache()
+        self.item_inspector.clear_cache()
+        self.debug_var_overrides.clear()
+        self.stage_debugger.clear_variable_overrides()
+        self.stage_debugger.clear()
         self.branch_cache.clear()
         self.root = None
         self.project = None
@@ -1130,9 +1136,12 @@ class MakerWindow(QMainWindow):
             self.editor.close()
         self.inline_audio_player.stop()
         self.debug_var_overrides.clear()
+        self.stage_debugger.clear_variable_overrides()
+        self.stage_debugger.clear()
         self.branch_cache.clear()
         self.live_preview.clear_cache()
         self.embedded_preview.clear_cache()
+        self.item_inspector.clear_cache()
         self.block_delegate.clear_cache()
         self.root = root
         self.project = project
@@ -1346,6 +1355,21 @@ class MakerWindow(QMainWindow):
                 self.items_list.setCurrentRow(idx)
                 break
 
+    def jump_to_edge_source(self, node_id: str, edge_id: str) -> None:
+        if self.project is None:
+            return
+        self.tabs.setCurrentWidget(self.story_tab)
+        self.select_node(node_id)
+        node = self.current_node()
+        if node is None or node["id"] != node_id:
+            return
+        self.inspector_tabs.setCurrentWidget(self.edges_tab)
+        for row_idx in range(self.edges_list.count()):
+            row = self.edges_list.item(row_idx)
+            if row is not None and row.data(Qt.ItemDataRole.UserRole) == edge_id:
+                self.edges_list.setCurrentRow(row_idx)
+                break
+
     def auto_layout_graph(self) -> None:
         if not self.require_project():
             return
@@ -1517,6 +1541,7 @@ class MakerWindow(QMainWindow):
             self.embedded_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
             self.live_preview_window.step_label.setText("未选中节点")
             self.embedded_step_label.setText("所见即所得舞台预览 · 未选中节点")
+            self.stage_debugger.clear()
             return
         for item in node["items"]:
             row = QListWidgetItem(self._format_item_label(item))
@@ -1675,6 +1700,11 @@ class MakerWindow(QMainWindow):
             inherit_prior=inherit,
             var_overrides=overrides,
         )
+        initial_pres = {
+            "background_asset_id": state.background_id,
+            "sprites": deepcopy(state.sprites),
+            "bgm": deepcopy(state.bgm),
+        }
         self.preview_window = PlayerWindow(
             game,
             self.root,
@@ -1682,6 +1712,7 @@ class MakerWindow(QMainWindow):
             initial_variables=state.variables,
             auto_start=True,
             autosave=False,
+            initial_presentation=initial_pres,
         )
         self.preview_window.show()
 
@@ -2026,6 +2057,7 @@ class MakerWindow(QMainWindow):
         edge["condition"] = condition
         self.mark_dirty()
         self.refresh_edges(node)
+        self.update_live_preview()
 
     def add_edge_effect(self):
         node = self.current_node()
@@ -2062,6 +2094,7 @@ class MakerWindow(QMainWindow):
             })
             self.mark_dirty()
             self.refresh_edges(node)
+            self.update_live_preview()
 
     def remove_edge_effect(self):
         node = self.current_node()
@@ -2081,6 +2114,7 @@ class MakerWindow(QMainWindow):
             edge["effects"].pop(labels.index(selected))
             self.mark_dirty()
             self.refresh_edges(node)
+            self.update_live_preview()
 
     def delete_edge(self):
         node = self.current_node()
@@ -2091,6 +2125,7 @@ class MakerWindow(QMainWindow):
         self.mark_dirty()
         self.refresh_edges(node)
         self.draw_graph()
+        self.update_live_preview()
 
     def set_start(self):
         node = self.current_node()
@@ -2312,6 +2347,7 @@ class MakerWindow(QMainWindow):
             })
             self.mark_dirty()
             self.refresh_node_variables(node)
+            self.update_live_preview()
 
     def edit_local_variable(self):
         node = self.current_node()
@@ -2354,6 +2390,7 @@ class MakerWindow(QMainWindow):
         self.mark_dirty()
         self.refresh_node_variables(node)
         self.refresh_edges(node)
+        self.update_live_preview()
 
     def delete_local_variable(self):
         node = self.current_node()
@@ -2376,6 +2413,7 @@ class MakerWindow(QMainWindow):
         self.project["variables"].remove(var)
         self.mark_dirty()
         self.refresh_node_variables(node)
+        self.update_live_preview()
 
     def integer_input(self, title: str, prompt: str) -> tuple[int, bool]:
         raw, accepted = QInputDialog.getText(self, title, prompt, text="0")
@@ -2866,17 +2904,34 @@ class MakerWindow(QMainWindow):
                 current_idx = index
         node_box.setCurrentIndex(current_idx)
         form.addRow("起始节点", node_box)
+        inherit = self.inherit_prior_btn.isChecked() if hasattr(self, "inherit_prior_btn") else True
+        seeded_state = (
+            resolve_stage_state(
+                self.project,
+                current["id"],
+                limit=0,
+                inherit_prior=inherit,
+                var_overrides=self.debug_var_overrides,
+            )
+            if current is not None
+            else None
+        )
         var_widgets: dict[str, tuple[str, QWidget]] = {}
         for var in self.project["variables"]:
+            default_val = (
+                seeded_state.variables.get(var["id"], var["initial_value"])
+                if seeded_state is not None
+                else self.debug_var_overrides.get(var["id"], var["initial_value"])
+            )
             if var["type"] == "int":
                 spin = QSpinBox()
                 spin.setRange(-1000000, 1000000)
-                spin.setValue(var["initial_value"])
+                spin.setValue(int(default_val))
                 form.addRow(f"变量 {var['name']}", spin)
                 var_widgets[var["id"]] = ("int", spin)
             else:
                 box = QCheckBox("true")
-                box.setChecked(var["initial_value"])
+                box.setChecked(bool(default_val))
                 form.addRow(f"变量 {var['name']}", box)
                 var_widgets[var["id"]] = ("bool", box)
         buttons = QDialogButtonBox(
@@ -2891,6 +2946,18 @@ class MakerWindow(QMainWindow):
         test_vars: dict[str, int | bool] = {}
         for vid, (kind, widget) in var_widgets.items():
             test_vars[vid] = widget.value() if kind == "int" else widget.isChecked()
+        start_state = resolve_stage_state(
+            self.project,
+            start_id,
+            limit=0,
+            inherit_prior=inherit,
+            var_overrides=test_vars,
+        )
+        initial_pres = {
+            "background_asset_id": start_state.background_id,
+            "sprites": deepcopy(start_state.sprites),
+            "bgm": deepcopy(start_state.bgm),
+        }
         try:
             game = compile_game(self.project, self.root, branch_cache=self.branch_cache)
         except (OSError, ValueError) as error:
@@ -2902,6 +2969,7 @@ class MakerWindow(QMainWindow):
             initial_variables=test_vars,
             auto_start=True,
             autosave=False,
+            initial_presentation=initial_pres,
         )
         self.preview_window.show()
 
