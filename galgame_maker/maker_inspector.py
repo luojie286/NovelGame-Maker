@@ -229,6 +229,7 @@ class ItemPropertyInspector(QFrame):
             self._item = item
             self._characters = characters
             self._assets = {a["id"]: a for a in assets}
+            self.last_change_key = None
             if item is None:
                 self.title_label.setText("选中条目属性")
                 self.stack.setCurrentIndex(0)

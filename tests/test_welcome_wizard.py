@@ -7,11 +7,13 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QPointF
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from galgame_maker.engine import StoryEngine
 from galgame_maker.maker import MakerWindow, ProjectSettingsDialog
+from galgame_maker.maker_stage import LiveStagePreview
 from galgame_maker.maker_style import DARK_STYLESHEET, LIGHT_STYLESHEET
 from galgame_maker.player import PlayerWindow
 from galgame_maker.project import (
@@ -31,7 +33,7 @@ from galgame_maker.studio_config import (
     save_studio_config,
     scan_workspace_projects,
 )
-from galgame_maker.versioning import create_version, list_versions
+from galgame_maker.versioning import create_version, list_versions, restore_version
 
 
 class ProjectSettingsAndRuntimeTests(unittest.TestCase):
@@ -474,10 +476,15 @@ class PR4ReviewRegressionTests(unittest.TestCase):
                 window.dirty = False
                 window.close()
 
-        lines = parse_quick_script("时间：黄昏\n注：环境说明\n苏晚晴：你好！\n：无名旁白", [])
+        lines = parse_quick_script(
+            "时间：黄昏\n注：环境说明\n12:30 午休集合\nhttps://avg-engine.com/docs\n苏晚晴：你好！\n：无名旁白",
+            [],
+        )
         self.assertEqual([(l.kind, l.speaker_name, l.text) for l in lines], [
             ("narration", None, "时间：黄昏"),
             ("narration", None, "注：环境说明"),
+            ("narration", None, "12:30 午休集合"),
+            ("narration", None, "https://avg-engine.com/docs"),
             ("dialogue", "苏晚晴", "你好！"),
             ("narration", None, "无名旁白"),
         ])
@@ -494,6 +501,136 @@ class PR4ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(history.undo()["v"], 2)
         self.assertEqual(history.undo()["v"], 0)
         self.assertFalse(history.can_undo)
+
+    def test_editor_stage_preview_matches_portrait_canvas_and_logical_drag(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "portrait_preview_proj"
+            project = create_project(root, "竖屏预览测试")
+            project["settings"] = {
+                "canvas_width": 1080,
+                "canvas_height": 1920,
+                "author": "",
+                "description": "",
+                "window_title": "",
+                "background_color": "#000000",
+                "autosave_enabled": False,
+                "autosave_interval_sec": 60,
+            }
+            sprite_src = base / "sprite.png"
+            img = QImage(200, 400, QImage.Format.Format_ARGB32)
+            img.fill(QColor("#ff5588"))
+            assert img.save(str(sprite_src))
+            spr = import_asset(root, project, sprite_src, "image", "女主")
+
+            preview = LiveStagePreview(interactive=True)
+            preview.resize(400, 600)
+            preview.set_state(
+                root,
+                project,
+                None,
+                {"center": {"asset_id": spr["id"], "placement": {"x": 960, "y": 1040, "scale_pct": 100, "z": 2}}},
+                speaker="苏晚晴",
+                dialogue_text="竖屏对齐测试",
+            )
+            self.assertEqual(preview.canvas_dimensions(), (1080.0, 1920.0))
+            rect = preview._sprite_rects["center"]
+            expected_ref_h = min(1920.0 * 0.8, 1080.0 * 1.1)  # 1188.0, matching Stage.paintEvent
+            self.assertAlmostEqual(rect.height(), expected_ref_h, places=1)
+            self.assertAlmostEqual(rect.center().x(), 540.0, places=1)
+            self.assertAlmostEqual(rect.bottom(), 1040.0 / 1080.0 * 1920.0, places=1)
+            preview.close()
+
+    def test_open_project_discard_cancel_unloads_and_manual_snapshots_survive_cap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "discard_open_proj"
+            project = create_project(root, "丢弃后取消打开")
+            project["settings"] = {
+                "canvas_width": 1920,
+                "canvas_height": 1080,
+                "author": "",
+                "description": "",
+                "window_title": "",
+                "background_color": "#000000",
+                "autosave_enabled": True,
+                "autosave_interval_sec": 10,
+            }
+            save_project(root, project)
+
+            # Verify Ctrl+S (save_project) & pre-restore backups survive >20 autosaves
+            first_ver = create_version(root, project, label="初始版本", auto=False)
+            project["title"] = "手动CtrlS节点"
+            save_project(root, project, record_version=True, version_label="保存快照")
+            project["title"] = "临时修改"
+            save_project(root, project)
+            restore_version(root, first_ver.version_id, backup_current=True)
+            for i in range(25):
+                project["title"] = f"自动批{i}"
+                save_project(
+                    root,
+                    project,
+                    record_version=True,
+                    version_label=f"自动保存{i}",
+                    auto_version=True,
+                    max_auto_versions=20,
+                    verify_existing_blobs=False,
+                )
+            labels = [v.label for v in list_versions(root)]
+            self.assertIn("保存快照", labels)
+            self.assertIn("恢复前自动备份", labels)
+            self.assertEqual(sum(1 for v in list_versions(root) if v.auto), 20)
+
+            window = MakerWindow(config_path=base / "cfg.json")
+            try:
+                loaded = load_project(root)
+                window.set_project(root, loaded)
+                window.project["title"] = "不应写盘的脏改"
+                window.mark_dirty()
+                with (
+                    patch("galgame_maker.maker.QMessageBox.question", return_value=QMessageBox.StandardButton.No),
+                    patch("galgame_maker.maker.QFileDialog.getExistingDirectory", return_value=""),
+                ):
+                    window.open_project()
+                self.assertIsNone(window.project)
+                self.assertFalse(window.autosave_timer.isActive())
+                self.assertFalse(window.dirty)
+                self.assertNotEqual(load_project(root)["title"], "不应写盘的脏改")
+            finally:
+                window.dirty = False
+                window.close()
+
+    def test_bundled_example_blocks_in_place_save_and_saves_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            example_dir = Path(__file__).resolve().parents[1] / "examples" / "short_story"
+            if not (example_dir / "project.json").is_file():
+                self.skipTest("examples/short_story not present")
+            before_bytes = (example_dir / "project.json").read_bytes()
+            window = MakerWindow(config_path=base / "cfg.json")
+            try:
+                window.set_project(example_dir, load_project(example_dir))
+                window.project["title"] = "示例修改测试"
+                window.mark_dirty()
+                with (
+                    patch("galgame_maker.maker.QMessageBox.information"),
+                    patch("galgame_maker.maker.QFileDialog.getExistingDirectory", return_value=""),
+                ):
+                    self.assertFalse(window.save())
+                self.assertEqual((example_dir / "project.json").read_bytes(), before_bytes)
+
+                copy_dir = base / "example_copy"
+                with (
+                    patch("galgame_maker.maker.QMessageBox.information"),
+                    patch("galgame_maker.maker.QFileDialog.getExistingDirectory", return_value=str(copy_dir)),
+                ):
+                    self.assertTrue(window.save())
+                self.assertEqual((example_dir / "project.json").read_bytes(), before_bytes)
+                self.assertEqual(load_project(copy_dir)["title"], "示例修改测试")
+                self.assertFalse(window._is_bundled_example)
+            finally:
+                window.dirty = False
+                window.close()
 
 
 if __name__ == "__main__":

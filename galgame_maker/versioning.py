@@ -317,17 +317,17 @@ def create_version(
         if sha not in seen_hashes:
             seen_hashes.add(sha)
             asset_hashes.append(sha)
+        live_path = resolve_asset_path(root, asset["path"])
         blob = _object_path(root, sha)
         if blob.is_file():
             if not verify_existing_blobs:
                 try:
-                    if blob.stat().st_size > 0 or sha == empty_sha:
+                    if live_path.is_file() and blob.stat().st_size == live_path.stat().st_size:
                         continue
                 except OSError:
                     pass
             elif _sha256_file(blob) == sha:
                 continue
-        live_path = resolve_asset_path(root, asset["path"])
         if not live_path.is_file():
             raise VersionIntegrityError(
                 f"无法创建版本：素材文件缺失 ({asset['name']} -> {asset['path']})",
@@ -455,7 +455,7 @@ def restore_version(
                 root,
                 current,
                 label="恢复前自动备份",
-                auto=True,
+                auto=False,
                 skip_if_unchanged=True,
             )
         except (OSError, ValueError, VersionError):
