@@ -443,7 +443,7 @@ class PR5ReviewRegressionTests(unittest.TestCase):
                 self.assertIs(window.inspector_tabs.currentWidget(), window.edges_tab)
                 self.assertEqual(window.current_edge()["id"], edge["id"])
 
-                # Debug playtest inherits presentation (bg + bgm)
+                # Debug playtest inherits presentation (bg + bgm) and disables manual saves
                 window.select_node(n2["id"])
                 with patch.object(PlayerWindow, "show", lambda self: None):
                     window._playtest_with_overrides({var["id"]: True})
@@ -452,10 +452,21 @@ class PR5ReviewRegressionTests(unittest.TestCase):
                 try:
                     self.assertEqual(pw.engine.presentation["background_asset_id"], bg_rec["id"])
                     self.assertEqual(pw.current_bgm_asset_id, bgm_rec["id"])
+                    self.assertFalse(pw.allow_manual_save)
+                    self.assertFalse(pw.save_button.isEnabled())
+                    with patch("galgame_maker.player.save_game") as mock_save:
+                        pw.save_slot(1)
+                        mock_save.assert_not_called()
                 finally:
                     pw.close()
 
-                # Overrides reset cleanly on set_project & clear when no node is selected
+                # Unload closes preview_window and clears caches cleanly
+                window._unload_project()
+                self.assertIsNone(window.preview_window)
+
+                # Re-load project and verify overrides reset cleanly on set_project & clear when deselected
+                window.set_project(root, project)
+                window.refresh_story(n2["id"])
                 window.stage_debugger.set_variable_override(var["id"], True)
                 self.assertTrue(window.stage_debugger.variable_overrides())
                 window.nodes_list.setCurrentRow(-1)

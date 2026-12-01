@@ -154,13 +154,22 @@ class StoryEngine:
                     return
                 if kind == "set_background":
                     self.presentation["background_asset_id"] = item["asset_id"]
+                    self.commands.append({"type": "set_background", "asset_id": item["asset_id"]})
                 elif kind == "show_sprite":
+                    placement = deepcopy(item.get("placement"))
                     self.presentation["sprites"][item["slot"]] = {
                         "asset_id": item["asset_id"],
-                        "placement": item.get("placement"),
+                        "placement": placement,
                     }
+                    self.commands.append({
+                        "type": "show_sprite",
+                        "slot": item["slot"],
+                        "asset_id": item["asset_id"],
+                        "placement": deepcopy(placement),
+                    })
                 elif kind == "hide_sprite":
                     self.presentation["sprites"].pop(item["slot"], None)
+                    self.commands.append({"type": "hide_sprite", "slot": item["slot"]})
                 elif kind == "play_bgm":
                     bgm = {
                         "asset_id": item["asset_id"],

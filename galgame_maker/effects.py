@@ -178,9 +178,9 @@ def apply_curtain_state(
     """Compute next resting curtain state and command payload, inheriting mode/color on open."""
     state = normalize_curtain(item)
     if state["action"] == "open" and isinstance(prev_curtain, dict):
-        if "mode" not in item and prev_curtain.get("mode") in CURTAIN_MODES:
+        if prev_curtain.get("mode") in CURTAIN_MODES:
             state["mode"] = prev_curtain["mode"]
-        if "color" not in item and isinstance(prev_curtain.get("color"), str):
+        if isinstance(prev_curtain.get("color"), str):
             state["color"] = _normalize_hex_color(prev_curtain["color"], state["color"])
     resting = dict(state) if state["action"] == "close" else None
     return resting, state
