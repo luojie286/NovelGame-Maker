@@ -12,12 +12,18 @@ from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QApplication, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout,
+    QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QSlider, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .engine import StoryEngine, StoryError
+from .player_settings import (
+    DEFAULT_PLAYER_SETTINGS,
+    load_player_settings,
+    normalize_player_settings,
+    save_player_settings,
+)
 from .project import resolve_asset_path
 from .rich_text import RichSpan, slice_rich_spans, spans_to_qt_html
 from .saves import AUTO_SLOT, SaveSlot, list_save_slots, load_game, save_game
@@ -331,6 +337,86 @@ class ThemedButton(QPushButton):
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
 
 
+class PlayerSettingsDialog(QDialog):
+    """In-game mixer and text-pacing settings modal."""
+
+    settings_changed = Signal(dict)
+
+    def __init__(self, settings: dict[str, int], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("游戏设置 · 音量与文字速度")
+        self.resize(440, 320)
+        self._loading = False
+        self._settings = normalize_player_settings(settings)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.bgm_slider, self.bgm_val_label = self._add_slider(
+            form, "背景音乐音量", 0, 100, self._settings["bgm_volume_pct"], lambda v: f"{v}%", "bgm_volume_pct"
+        )
+        self.sfx_slider, self.sfx_val_label = self._add_slider(
+            form, "音效音量", 0, 100, self._settings["sfx_volume_pct"], lambda v: f"{v}%", "sfx_volume_pct"
+        )
+        self.voice_slider, self.voice_val_label = self._add_slider(
+            form, "语音音量", 0, 100, self._settings["voice_volume_pct"], lambda v: f"{v}%", "voice_volume_pct"
+        )
+        self.speed_slider, self.speed_val_label = self._add_slider(
+            form, "文字速度", 10, 80, self._settings["text_speed_ms"], lambda v: f"{v} ms/字（越小越快）", "text_speed_ms"
+        )
+        self.auto_slider, self.auto_val_label = self._add_slider(
+            form, "自动等待间隔", 400, 4000, self._settings["auto_delay_ms"], lambda v: f"{v} ms", "auto_delay_ms"
+        )
+        layout.addLayout(form)
+
+        bottom = QHBoxLayout()
+        self.reset_btn = QPushButton("恢复默认")
+        self.reset_btn.clicked.connect(self.reset_defaults)
+        bottom.addWidget(self.reset_btn)
+        bottom.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.accept)
+        bottom.addWidget(buttons)
+        layout.addLayout(bottom)
+
+    def _add_slider(self, form: QFormLayout, title: str, low: int, high: int, value: int, fmt, key: str):
+        row = QHBoxLayout()
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(low, high)
+        slider.setValue(value)
+        val_label = QLabel(fmt(value))
+        val_label.setMinimumWidth(110)
+
+        def on_changed(val: int) -> None:
+            val_label.setText(fmt(val))
+            if not self._loading:
+                self._settings[key] = int(val)
+                self.settings_changed.emit(dict(self._settings))
+
+        slider.valueChanged.connect(on_changed)
+        row.addWidget(slider, 1)
+        row.addWidget(val_label)
+        form.addRow(title, row)
+        return slider, val_label
+
+    def reset_defaults(self) -> None:
+        self._loading = True
+        try:
+            self._settings = dict(DEFAULT_PLAYER_SETTINGS)
+            self.bgm_slider.setValue(self._settings["bgm_volume_pct"])
+            self.sfx_slider.setValue(self._settings["sfx_volume_pct"])
+            self.voice_slider.setValue(self._settings["voice_volume_pct"])
+            self.speed_slider.setValue(self._settings["text_speed_ms"])
+            self.auto_slider.setValue(self._settings["auto_delay_ms"])
+        finally:
+            self._loading = False
+        self.settings_changed.emit(dict(self._settings))
+
+    def current_settings(self) -> dict[str, int]:
+        return dict(self._settings)
+
+
 class PlayerWindow(QMainWindow):
     def __init__(
         self,
@@ -341,6 +427,7 @@ class PlayerWindow(QMainWindow):
         auto_start: bool = False,
         *,
         autosave: bool = True,
+        local_appdata: Path | str | None = None,
     ):
         super().__init__()
         self.game = game
@@ -348,7 +435,15 @@ class PlayerWindow(QMainWindow):
         self.start_node_id = start_node_id
         self.initial_variables = initial_variables
         self.autosave = autosave
+        self._local_appdata = local_appdata
         self.engine: StoryEngine | None = None
+        self.player_settings = (
+            load_player_settings(game.get("game_id", "default"), local_appdata)
+            if (autosave or local_appdata is not None)
+            else dict(DEFAULT_PLAYER_SETTINGS)
+        )
+        self.current_bgm_base_volume: int = 100
+        self.ui_hidden: bool = False
         window_title = (game.get("display") or {}).get("window_title") or game["title"]
         self.setWindowTitle(window_title)
         self.resize(1200, 720)
@@ -374,6 +469,7 @@ class PlayerWindow(QMainWindow):
         for label, action in (
             ("开始游戏", self.start_new_game),
             ("读取存档", self.show_title_load),
+            ("游戏设置", self.show_settings),
             ("退出", self.close),
         ):
             row = QHBoxLayout()
@@ -431,33 +527,41 @@ class PlayerWindow(QMainWindow):
         dialogue_layout.addWidget(self.text, 1)
 
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setSpacing(6)
         actions.addStretch()
         self.mode_buttons = {}
         for mode, label in (("auto", "自动"), ("skip", "快进")):
             button = ThemedButton(label, game, root, "menu")
-            button.setFixedSize(92, 32)
+            button.setFixedSize(72, 32)
             button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
             self.mode_buttons[mode] = button
             actions.addWidget(button)
         backlog_button = ThemedButton("回看", game, root, "menu")
-        backlog_button.setFixedSize(82, 32)
+        backlog_button.setFixedSize(68, 32)
         backlog_button.clicked.connect(self.show_backlog)
         actions.addWidget(backlog_button)
         self.advance_button = ThemedButton("继续", game, root, "menu")
-        self.advance_button.setFixedSize(92, 32)
+        self.advance_button.setFixedSize(72, 32)
         self.advance_button.clicked.connect(self.advance)
         actions.addWidget(self.advance_button)
+        self.hide_ui_button = ThemedButton("隐藏", game, root, "menu")
+        self.hide_ui_button.setFixedSize(68, 32)
+        self.hide_ui_button.clicked.connect(self.toggle_ui_hidden)
+        actions.addWidget(self.hide_ui_button)
+        self.settings_button = ThemedButton("设置", game, root, "menu")
+        self.settings_button.setFixedSize(68, 32)
+        self.settings_button.clicked.connect(self.show_settings)
+        actions.addWidget(self.settings_button)
         self.save_button = ThemedButton("保存", game, root, "menu")
-        self.save_button.setFixedSize(82, 32)
+        self.save_button.setFixedSize(68, 32)
         self.save_button.clicked.connect(self.show_save_menu)
         actions.addWidget(self.save_button)
         load_button = ThemedButton("读取", game, root, "menu")
-        load_button.setFixedSize(82, 32)
+        load_button.setFixedSize(68, 32)
         load_button.clicked.connect(self.show_load_menu)
         actions.addWidget(load_button)
         title_button = ThemedButton("返回标题", game, root, "menu")
-        title_button.setFixedSize(112, 32)
+        title_button.setFixedSize(96, 32)
         title_button.clicked.connect(self.return_to_title)
         actions.addWidget(title_button)
         dialogue_layout.addLayout(actions)
@@ -481,7 +585,7 @@ class PlayerWindow(QMainWindow):
         self.credits.errorOccurred.connect(self.media_error)
         self.effects: list[QMediaPlayer] = []
         self.timer = QTimer(self)
-        self.timer.setInterval(30)
+        self.timer.setInterval(int(self.player_settings["text_speed_ms"]))
         self.timer.timeout.connect(self.reveal_character)
         self.mode = None
         self.mode_timer = QTimer(self)
@@ -529,17 +633,67 @@ class PlayerWindow(QMainWindow):
         rows = max(1, height // line_height)
         return min(80, max(1, cols * rows))
 
+    def _apply_audio_volumes(self) -> None:
+        bgm_vol = (self.current_bgm_base_volume / 100.0) * (self.player_settings["bgm_volume_pct"] / 100.0)
+        self.bgm.audioOutput().setVolume(max(0.0, min(1.0, bgm_vol)))
+        if self.voice is not None and self.voice.audioOutput() is not None:
+            self.voice.audioOutput().setVolume(max(0.0, min(1.0, self.player_settings["voice_volume_pct"] / 100.0)))
+
+    def apply_player_settings(self, settings: dict[str, int], *, persist: bool = True) -> None:
+        self.player_settings = normalize_player_settings(settings)
+        self.timer.setInterval(int(self.player_settings["text_speed_ms"]))
+        self._apply_audio_volumes()
+        if persist and (self.autosave or self._local_appdata is not None):
+            save_player_settings(
+                self.game.get("game_id", "default"),
+                self.player_settings,
+                self._local_appdata,
+            )
+
+    def show_settings(self) -> None:
+        self.set_mode(None)
+        dialog = PlayerSettingsDialog(self.player_settings, parent=self)
+        dialog.settings_changed.connect(lambda s: self.apply_player_settings(s, persist=True))
+        dialog.exec()
+
+    def set_ui_hidden(self, hidden: bool) -> None:
+        self.ui_hidden = bool(hidden)
+        if hidden:
+            self.set_mode(None)
+            self.dialogue_panel.hide()
+            self.choice_area.hide()
+        else:
+            self.dialogue_panel.show()
+            if self.engine is not None and self.engine.phase in {"waiting_choice", "stalled"}:
+                choices = self.engine.nodes[self.engine.node_id].get("choices", [])
+                self.choice_area.setVisible(bool(choices))
+
+    def toggle_ui_hidden(self) -> None:
+        if self.pages.currentIndex() == 1:
+            self.set_ui_hidden(not self.ui_hidden)
+
     def keyPressEvent(self, event):
-        if (
-            self.pages.currentIndex() == 1
-            and event.key() in {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter}
-        ):
-            self.advance()
+        if event.key() == Qt.Key.Key_F11:
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.showFullScreen()
             return
+        if self.pages.currentIndex() == 1:
+            if event.key() == Qt.Key.Key_H:
+                self.toggle_ui_hidden()
+                return
+            if event.key() == Qt.Key.Key_Escape and self.ui_hidden:
+                self.set_ui_hidden(False)
+                return
+            if event.key() in {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                self.advance()
+                return
         super().keyPressEvent(event)
 
     def start_new_game(self):
         self.stop_session_media()
+        self.set_ui_hidden(False)
         self.engine = StoryEngine(
             self.game,
             start_node_id=self.start_node_id,
@@ -551,6 +705,7 @@ class PlayerWindow(QMainWindow):
 
     def return_to_title(self):
         self.stop_session_media()
+        self.set_ui_hidden(False)
         self.pages.setCurrentIndex(0)
 
     def stop_session_media(self):
@@ -600,7 +755,7 @@ class PlayerWindow(QMainWindow):
         if not self.autosave or self.engine.phase not in {"waiting_advance", "waiting_choice", "stalled"}:
             return
         try:
-            save_game(self.engine, self.game, AUTO_SLOT)
+            save_game(self.engine, self.game, AUTO_SLOT, local_appdata=self._local_appdata)
         except (OSError, ValueError, KeyError) as error:
             self.statusBar().showMessage(f"自动存档失败：{error}", 5000)
 
@@ -632,7 +787,12 @@ class PlayerWindow(QMainWindow):
             self.text.setText(self.current_text[:cut])
 
     def advance(self):
-        if self.engine is None or self.engine.phase != "waiting_advance":
+        if self.engine is None:
+            return
+        if self.ui_hidden:
+            self.set_ui_hidden(False)
+            return
+        if self.engine.phase != "waiting_advance":
             return
         self.set_mode(None)
         if self._wait_timer.isActive():
@@ -675,7 +835,8 @@ class PlayerWindow(QMainWindow):
         if self.mode == "skip":
             self.mode_timer.start(75)
         elif self.mode == "auto":
-            self.mode_timer.start(min(6500, 1200 + 65 * len(self.current_text)))
+            base_delay = int(self.player_settings.get("auto_delay_ms", 1200))
+            self.mode_timer.start(min(8500, base_delay + 65 * len(self.current_text)))
 
     def timed_advance(self):
         if self.mode is None or self.engine.phase != "waiting_advance":
@@ -790,7 +951,7 @@ class PlayerWindow(QMainWindow):
                     lambda checked=False, selected=choice["id"]: self.choose(selected)
                 )
                 self.choice_layout.addWidget(button)
-            self.choice_area.setVisible(bool(choices))
+            self.choice_area.setVisible(bool(choices) and not self.ui_hidden)
         else:
             self.choice_area.hide()
         if phase == "finished":
@@ -808,11 +969,12 @@ class PlayerWindow(QMainWindow):
             kind = command["type"]
             if kind == "play_bgm":
                 self.current_bgm_asset_id = command["asset_id"]
+                self.current_bgm_base_volume = int(command.get("volume_pct", 100))
                 self.bgm.setSource(self.asset_url(command["asset_id"]))
                 self.bgm.setLoops(
                     QMediaPlayer.Loops.Infinite if command["loop"] else QMediaPlayer.Loops.Once
                 )
-                self.bgm.audioOutput().setVolume(command["volume_pct"] / 100)
+                self._apply_audio_volumes()
                 self.bgm.play()
             elif kind == "stop_bgm":
                 self.current_bgm_asset_id = None
@@ -823,6 +985,7 @@ class PlayerWindow(QMainWindow):
                         self.voice = QMediaPlayer(self)
                         self.voice.setAudioOutput(QAudioOutput(self.voice))
                         self.voice.errorOccurred.connect(self.voice_error)
+                    self._apply_audio_volumes()
                     self.voice.setSource(self.asset_url(command["asset_id"]))
                     self.voice.play()
             elif kind == "stop_voice":
@@ -832,7 +995,8 @@ class PlayerWindow(QMainWindow):
                 asset_id = command["asset_id"]
                 effect = QMediaPlayer(self)
                 output = QAudioOutput(effect)
-                output.setVolume(command["volume_pct"] / 100)
+                sfx_vol = (int(command.get("volume_pct", 100)) / 100.0) * (self.player_settings["sfx_volume_pct"] / 100.0)
+                output.setVolume(max(0.0, min(1.0, sfx_vol)))
                 effect.setAudioOutput(output)
                 effect.setSource(self.asset_url(asset_id))
                 self.effects.append(effect)
@@ -933,7 +1097,7 @@ class PlayerWindow(QMainWindow):
     def show_save_menu(self):
         self.set_mode(None)
         menu = QMenu(self)
-        for info in list_save_slots(self.game):
+        for info in list_save_slots(self.game, local_appdata=self._local_appdata):
             slot = info["slot"]
             menu.addAction(
                 self._slot_label(info),
@@ -944,7 +1108,9 @@ class PlayerWindow(QMainWindow):
     def show_load_menu(self):
         self.set_mode(None)
         menu = QMenu(self)
-        for info in list_save_slots(self.game, include_auto=self.autosave):
+        for info in list_save_slots(
+            self.game, local_appdata=self._local_appdata, include_auto=self.autosave,
+        ):
             slot = info["slot"]
             action = menu.addAction(
                 self._slot_label(info),
@@ -960,13 +1126,14 @@ class PlayerWindow(QMainWindow):
 
     def save_slot(self, slot: SaveSlot):
         try:
-            save_game(self.engine, self.game, slot)
+            save_game(self.engine, self.game, slot, local_appdata=self._local_appdata)
         except (OSError, ValueError, KeyError) as error:
             QMessageBox.warning(self, "无法保存", str(error))
 
     def load_slot(self, slot: SaveSlot):
-        replacement = load_game(self.game, slot)
+        replacement = load_game(self.game, slot, local_appdata=self._local_appdata)
         self.stop_session_media()
+        self.set_ui_hidden(False)
         self.engine = replacement
         self.pages.setCurrentIndex(1)
 

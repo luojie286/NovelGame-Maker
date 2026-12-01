@@ -8,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -623,10 +624,20 @@ class ScriptBlockDelegate(QStyledItemDelegate):
 
 
 class ScriptBlockListWidget(QListWidget):
-    """QListWidget subclass capturing Tab for LetsGal quick-insert palette & Delete for removal."""
+    """QListWidget subclass supporting Tab quick-insert, Delete, Ctrl+D duplicate, and drag reorder."""
 
     tab_palette_requested = Signal()
     delete_requested = Signal()
+    duplicate_requested = Signal()
+    order_changed = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
 
     def event(self, e: QEvent) -> bool:
         if e.type() == QEvent.Type.KeyPress:
@@ -641,7 +652,21 @@ class ScriptBlockListWidget(QListWidget):
             self.delete_requested.emit()
             event.accept()
             return
+        if event.key() == Qt.Key.Key_D and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.duplicate_requested.emit()
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def dropEvent(self, event) -> None:
+        super().dropEvent(event)
+        ordered_ids = [
+            str(self.item(idx).data(Qt.ItemDataRole.UserRole))
+            for idx in range(self.count())
+            if self.item(idx) is not None and self.item(idx).data(Qt.ItemDataRole.UserRole)
+        ]
+        if ordered_ids:
+            self.order_changed.emit(ordered_ids)
 
 
 class QuickInsertPaletteDialog(QDialog):
