@@ -114,6 +114,7 @@ class ItemPropertyInspector(QFrame):
         self._characters: list[dict[str, Any]] = []
         self._assets: dict[str, dict[str, Any]] = {}
         self._loading = False
+        self.last_change_key: str | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 6, 8, 6)
@@ -297,6 +298,7 @@ class ItemPropertyInspector(QFrame):
             self._item["type"] = "dialogue"
             self._item["character_id"] = char_id
             self.voice_btn.setEnabled(True)
+        self.last_change_key = None
         self.item_modified.emit(self._item["id"])
 
     def _on_text_changed(self) -> None:
@@ -307,6 +309,7 @@ class ItemPropertyInspector(QFrame):
         new_text = self.text_edit.toPlainText()
         if self._item.get("text") != new_text:
             self._item["text"] = new_text
+            self.last_change_key = f"text:{self._item['id']}"
             self.item_modified.emit(self._item["id"])
 
     def _on_sprite_changed(self) -> None:
@@ -319,6 +322,7 @@ class ItemPropertyInspector(QFrame):
             "scale_pct": self.scale_spin.value(),
             "z": self.z_spin.value(),
         }
+        self.last_change_key = f"sprite:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
 
