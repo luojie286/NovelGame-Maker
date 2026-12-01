@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -47,6 +48,7 @@ from .effects import (
     normalize_wait,
 )
 from .project import resolve_asset_path
+from .rich_text import strip_rich_tags
 from .script_composer import ParsedScriptLine, parse_quick_script
 
 
@@ -160,6 +162,7 @@ class ItemPropertyInspector(QFrame):
         self._item: dict[str, Any] | None = None
         self._characters: list[dict[str, Any]] = []
         self._assets: dict[str, dict[str, Any]] = {}
+        self._variables: list[dict[str, Any]] = []
         self._root: Path | None = None
         self._loading = False
 
@@ -207,6 +210,43 @@ class ItemPropertyInspector(QFrame):
         top_row.addWidget(self.voice_preview_btn)
         text_layout.addLayout(top_row)
 
+        rt_row = QHBoxLayout()
+        rt_row.setSpacing(4)
+        self.rt_bold_btn = QPushButton("B")
+        self.rt_bold_btn.setProperty("pill", True)
+        self.rt_bold_btn.setToolTip("加粗 [b]...[/b]")
+        self.rt_bold_btn.clicked.connect(lambda: self.wrap_selection_with_tag("[b]", "[/b]", "重点"))
+        rt_row.addWidget(self.rt_bold_btn)
+
+        self.rt_italic_btn = QPushButton("I")
+        self.rt_italic_btn.setProperty("pill", True)
+        self.rt_italic_btn.setToolTip("斜体 [i]...[/i]")
+        self.rt_italic_btn.clicked.connect(lambda: self.wrap_selection_with_tag("[i]", "[/i]", "心声"))
+        rt_row.addWidget(self.rt_italic_btn)
+
+        self.rt_color_btn = QPushButton("颜色")
+        self.rt_color_btn.setProperty("pill", True)
+        self.rt_color_btn.setToolTip("插入颜色标签 [color=#HEX]...[/color]")
+        self.rt_color_btn.clicked.connect(self._insert_color_tag)
+        rt_row.addWidget(self.rt_color_btn)
+
+        self.rt_ruby_btn = QPushButton("注音")
+        self.rt_ruby_btn.setProperty("pill", True)
+        self.rt_ruby_btn.setToolTip("插入注音 [ruby=注音]正文[/ruby]")
+        self.rt_ruby_btn.clicked.connect(self._insert_ruby_tag)
+        rt_row.addWidget(self.rt_ruby_btn)
+
+        self.rt_var_combo = QComboBox()
+        self.rt_var_combo.setMinimumWidth(90)
+        rt_row.addWidget(self.rt_var_combo, 1)
+
+        self.rt_var_insert_btn = QPushButton("{{变量}}")
+        self.rt_var_insert_btn.setProperty("pill", True)
+        self.rt_var_insert_btn.setToolTip("在光标处插入变量占位符 {{变量名}}")
+        self.rt_var_insert_btn.clicked.connect(self._insert_selected_variable)
+        rt_row.addWidget(self.rt_var_insert_btn)
+        text_layout.addLayout(rt_row)
+
         self.text_edit = QTextEdit()
         self.text_edit.setMaximumHeight(92)
         self.text_edit.setPlaceholderText("直接编辑对白或旁白内容，预览画面将实时同步…")
@@ -247,6 +287,14 @@ class ItemPropertyInspector(QFrame):
         info_col.addWidget(self.sprite_asset_label)
         row1.addLayout(info_col, 1)
         sprite_layout.addLayout(row1)
+
+        variant_row = QHBoxLayout()
+        variant_row.setSpacing(6)
+        variant_row.addWidget(QLabel("神态/变体"))
+        self.sprite_variant_combo = QComboBox()
+        self.sprite_variant_combo.currentIndexChanged.connect(self._on_sprite_variant_changed)
+        variant_row.addWidget(self.sprite_variant_combo, 1)
+        sprite_layout.addLayout(variant_row)
 
         preset_row = QHBoxLayout()
         preset_row.setSpacing(4)
@@ -628,7 +676,7 @@ class ItemPropertyInspector(QFrame):
             return QPixmap()
 
     def _update_text_stats(self, text: str) -> None:
-        chars = len(text)
+        chars = len(strip_rich_tags(text))
         pages = max(1, (chars + 79) // 80) if chars else 1
         self.text_stats_label.setText(f"{chars} 字 · 约 {pages} 页")
 
@@ -639,12 +687,15 @@ class ItemPropertyInspector(QFrame):
         assets: list[dict[str, Any]],
         *,
         root: Path | None = None,
+        variables: list[dict[str, Any]] | None = None,
     ) -> None:
         self._loading = True
         try:
             self._item = item
             self._characters = characters
             self._assets = {a["id"]: a for a in assets}
+            if variables is not None:
+                self._variables = list(variables)
             if root is not None:
                 self._root = root
             self.replay_btn.setEnabled(item is not None)
@@ -673,6 +724,7 @@ class ItemPropertyInspector(QFrame):
                 text = item.get("text", "")
                 if self.text_edit.toPlainText() != text:
                     self.text_edit.setPlainText(text)
+                self._refresh_rt_variables()
                 self._update_text_stats(text)
                 self.stack.setCurrentIndex(1)
             elif kind == "show_sprite":
@@ -683,6 +735,7 @@ class ItemPropertyInspector(QFrame):
                 asset_id = item.get("asset_id", "")
                 asset_name = self._assets.get(asset_id, {}).get("name", "未找到素材")
                 self.sprite_asset_label.setText(f"立绘：{asset_name}")
+                self._populate_sprite_variants(asset_id)
                 pix = self._load_thumb_pixmap(asset_id, 46, 46)
                 if not pix.isNull():
                     self.sprite_thumb_label.setPixmap(pix)
@@ -787,6 +840,120 @@ class ItemPropertyInspector(QFrame):
                 self.stack.setCurrentIndex(3)
         finally:
             self._loading = False
+
+    def set_variables(self, variables: list[dict[str, Any]]) -> None:
+        self._variables = list(variables)
+        self._refresh_rt_variables()
+
+    def _refresh_rt_variables(self) -> None:
+        prev = self.rt_var_combo.currentData()
+        self.rt_var_combo.blockSignals(True)
+        self.rt_var_combo.clear()
+        selected_idx = -1
+        for idx, var in enumerate(self._variables):
+            name = str(var.get("name", ""))
+            if not name:
+                continue
+            self.rt_var_combo.addItem(f"{name} ({var.get('type', 'int')})", name)
+            if name == prev:
+                selected_idx = self.rt_var_combo.count() - 1
+        if self.rt_var_combo.count() == 0:
+            self.rt_var_combo.addItem("无变量", "")
+            self.rt_var_insert_btn.setEnabled(False)
+        else:
+            self.rt_var_combo.setCurrentIndex(max(0, selected_idx))
+            self.rt_var_insert_btn.setEnabled(True)
+        self.rt_var_combo.blockSignals(False)
+
+    def wrap_selection_with_tag(self, prefix: str, suffix: str, placeholder: str = "文本") -> None:
+        """Wrap selected text in text_edit with rich tags or insert placeholder at cursor."""
+        if self._item is None or self._item.get("type") not in {"dialogue", "narration"}:
+            return
+        cursor = self.text_edit.textCursor()
+        selected = cursor.selectedText().replace("\u2029", "\n")
+        body = selected if selected else placeholder
+        cursor.insertText(f"{prefix}{body}{suffix}")
+        self.text_edit.setTextCursor(cursor)
+        self.text_edit.setFocus()
+
+    def _insert_color_tag(self) -> None:
+        chosen = QColorDialog.getColor(QColor("#D92D20"), self, "选择文字颜色")
+        if chosen.isValid():
+            self.wrap_selection_with_tag(f"[color={chosen.name().upper()}]", "[/color]", "彩色")
+
+    def _insert_ruby_tag(self) -> None:
+        reading, accepted = QInputDialog.getText(self, "添加注音", "注音读法（Ruby）：", text="zhù yīn")
+        if accepted and reading.strip():
+            self.wrap_selection_with_tag(f"[ruby={reading.strip()}]", "[/ruby]", "文字")
+
+    def _insert_selected_variable(self) -> None:
+        var_name = self.rt_var_combo.currentData()
+        if not var_name or self._item is None or self._item.get("type") not in {"dialogue", "narration"}:
+            return
+        cursor = self.text_edit.textCursor()
+        cursor.insertText(f"{{{{{var_name}}}}}")
+        self.text_edit.setTextCursor(cursor)
+        self.text_edit.setFocus()
+
+    def _populate_sprite_variants(self, current_asset_id: str) -> None:
+        self.sprite_variant_combo.blockSignals(True)
+        self.sprite_variant_combo.clear()
+        current_asset = self._assets.get(current_asset_id)
+        char_id = None
+        if current_asset and isinstance(current_asset.get("sprite_variant"), dict):
+            char_id = current_asset["sprite_variant"].get("character_id")
+
+        candidates: list[dict[str, Any]] = []
+        for asset in self._assets.values():
+            if asset.get("kind") != "image":
+                continue
+            variant = asset.get("sprite_variant")
+            if char_id:
+                if isinstance(variant, dict) and variant.get("character_id") == char_id:
+                    candidates.append(asset)
+            else:
+                if isinstance(variant, dict) or "立绘" in asset.get("tags", []):
+                    candidates.append(asset)
+        if current_asset and all(a["id"] != current_asset_id for a in candidates):
+            candidates.insert(0, current_asset)
+
+        target_idx = 0
+        for idx, asset in enumerate(candidates):
+            variant = asset.get("sprite_variant")
+            if isinstance(variant, dict):
+                label = (
+                    f"{variant.get('expression', '')} · {variant.get('outfit', '')} · "
+                    f"{variant.get('action', '')}（{asset['name']}）"
+                )
+            else:
+                label = asset["name"]
+            self.sprite_variant_combo.addItem(label, asset["id"])
+            if asset["id"] == current_asset_id:
+                target_idx = idx
+        if candidates:
+            self.sprite_variant_combo.setCurrentIndex(target_idx)
+            self.sprite_variant_combo.setEnabled(True)
+        else:
+            self.sprite_variant_combo.addItem("暂无立绘变体", current_asset_id)
+            self.sprite_variant_combo.setEnabled(False)
+        self.sprite_variant_combo.blockSignals(False)
+
+    def _on_sprite_variant_changed(self) -> None:
+        if self._loading or self._item is None or self._item["type"] != "show_sprite":
+            return
+        chosen_id = self.sprite_variant_combo.currentData()
+        if not chosen_id or chosen_id == self._item.get("asset_id"):
+            return
+        self._item["asset_id"] = chosen_id
+        asset_name = self._assets.get(chosen_id, {}).get("name", "未找到素材")
+        self.sprite_asset_label.setText(f"立绘：{asset_name}")
+        pix = self._load_thumb_pixmap(chosen_id, 46, 46)
+        if not pix.isNull():
+            self.sprite_thumb_label.setPixmap(pix)
+        else:
+            self.sprite_thumb_label.clear()
+            self.sprite_thumb_label.setText("立绘")
+        self.item_modified.emit(self._item["id"])
 
     def _on_speaker_changed(self) -> None:
         if self._loading or self._item is None:

@@ -30,6 +30,7 @@ from .effects import (
     normalize_filter,
     normalize_particle,
 )
+from .rich_text import interpolate_variables, strip_rich_tags
 
 
 @dataclass(frozen=True)
@@ -360,6 +361,14 @@ def resolve_stage_state(
             expected = int if vars_by_id[vid]["type"] == "int" else bool
             if type(val) is expected:
                 variables_state[vid] = val
+
+    if dialogue_text:
+        vars_by_name = {
+            vars_by_id[vid]["name"]: val
+            for vid, val in variables_state.items()
+            if vid in vars_by_id and vars_by_id[vid].get("name")
+        }
+        dialogue_text = interpolate_variables(dialogue_text, vars_by_name)
 
     ordered_keys: list[str] = []
     if "bg" in source_map:
@@ -769,7 +778,7 @@ class StageDebuggerPanel(QWidget):
                     f"滤镜：{format_performance_summary({'type': 'filter', **state.screen_filter})}"
                 )
             if state.speaker or state.dialogue_text:
-                preview = state.dialogue_text.replace("\n", " ")[:36]
+                preview = strip_rich_tags(state.dialogue_text).replace("\n", " ")[:36]
                 spk = f"{state.speaker}：" if state.speaker else ""
                 self.stage_state_list.addItem(f"台词：{spk}{preview}")
             if state.choices:

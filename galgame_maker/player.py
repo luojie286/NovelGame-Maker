@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from .engine import StoryEngine, StoryError
 from .project import resolve_asset_path
+from .rich_text import RichSpan, slice_rich_spans, spans_to_qt_html
 from .saves import AUTO_SLOT, SaveSlot, list_save_slots, load_game, save_game
 from .stage_effects import (
     apply_camera_transform,
@@ -495,6 +496,8 @@ class PlayerWindow(QMainWindow):
         self._pending_wait_ms = 0
         self.revealed = 0
         self.current_text = ""
+        self.current_rich_spans: list[RichSpan] = []
+        self.current_page_has_rich = False
         self.apply_theme()
         if auto_start:
             self.start_new_game()
@@ -613,6 +616,21 @@ class PlayerWindow(QMainWindow):
         if self.revealed < len(boundaries) and not self.timer.isActive():
             self.timer.start()
 
+    def _set_dialogue_reveal(self, revealed_count: int) -> None:
+        if revealed_count <= 0 or not self.current_text:
+            self.text.setTextFormat(Qt.TextFormat.PlainText)
+            self.text.clear()
+            return
+        boundaries = grapheme_ends(self.current_text)
+        cut = len(self.current_text) if revealed_count >= len(boundaries) else boundaries[revealed_count - 1]
+        if self.current_page_has_rich:
+            self.text.setTextFormat(Qt.TextFormat.RichText)
+            sliced = slice_rich_spans(self.current_rich_spans, 0, cut)
+            self.text.setText(spans_to_qt_html(sliced))
+        else:
+            self.text.setTextFormat(Qt.TextFormat.PlainText)
+            self.text.setText(self.current_text[:cut])
+
     def advance(self):
         if self.engine is None or self.engine.phase != "waiting_advance":
             return
@@ -624,7 +642,7 @@ class PlayerWindow(QMainWindow):
         if self.revealed < len(clusters):
             self.revealed = len(clusters)
             self.timer.stop()
-            self.text.setText(self.current_text)
+            self._set_dialogue_reveal(self.revealed)
             return
         self.advance_page()
 
@@ -684,9 +702,12 @@ class PlayerWindow(QMainWindow):
         for entry in self.engine.history:
             item = self.engine.history_item(entry)
             speaker = self.characters.get(item.get("character_id"))
+            text_val = item["text"]
             if "choice_id" in entry:
                 speaker = "已选"
-            paragraphs.append(f"{speaker}：{item['text']}" if speaker else item["text"])
+            else:
+                text_val = self.engine.render_plain_text(text_val)
+            paragraphs.append(f"{speaker}：{text_val}" if speaker else text_val)
         text.setPlainText("\n\n".join(paragraphs) or "暂无记录")
         text.verticalScrollBar().setValue(text.verticalScrollBar().maximum())
         layout.addWidget(text)
@@ -700,9 +721,7 @@ class PlayerWindow(QMainWindow):
         self.revealed += 1
         if self.revealed >= len(boundaries):
             self.timer.stop()
-            self.text.setText(self.current_text)
-        else:
-            self.text.setText(self.current_text[:boundaries[self.revealed - 1]])
+        self._set_dialogue_reveal(self.revealed)
 
     def refresh(self, reveal_immediately: bool = False):
         if self.engine is None:
@@ -725,25 +744,31 @@ class PlayerWindow(QMainWindow):
                 item.get("character_id") if item.get("type") == "dialogue" else None
             )
             self.speaker.setText(self.characters.get(item.get("character_id"), ""))
-            self.current_text = self.engine.current_page(max_chars=self.dialogue_page_capacity())
+            self.current_text, self.current_rich_spans, self.current_page_has_rich = (
+                self.engine.current_page_rich(max_chars=self.dialogue_page_capacity())
+            )
             if reveal_immediately:
                 self._pending_wait_ms = 0
                 self.revealed = len(grapheme_ends(self.current_text))
-                self.text.setText(self.current_text)
+                self._set_dialogue_reveal(self.revealed)
             elif self._pending_wait_ms > 0:
                 self.revealed = 0
-                self.text.clear()
+                self._set_dialogue_reveal(0)
                 wait_ms = self._pending_wait_ms
                 self._pending_wait_ms = 0
                 self._wait_timer.start(wait_ms)
             else:
                 self.revealed = 0
-                self.text.clear()
+                self._set_dialogue_reveal(0)
                 self.timer.start()
         else:
             self._pending_wait_ms = 0
+            self.current_text = ""
+            self.current_rich_spans = []
+            self.current_page_has_rich = False
             self.stage.active_character_id = None
             self.speaker.clear()
+            self.text.setTextFormat(Qt.TextFormat.PlainText)
             if self.engine.error:
                 self.text.setText("没有可进入的后继")
             elif phase == "stalled" and not self.engine.nodes[self.engine.node_id].get("choices"):

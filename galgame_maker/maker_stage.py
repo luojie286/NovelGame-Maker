@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import (
+    QAbstractTextDocumentLayout,
+    QColor,
+    QImage,
+    QPainter,
+    QPen,
+    QTextDocument,
+)
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .effects import (
@@ -25,6 +32,7 @@ from .effects import (
 )
 from .maker_style import MAKER_STYLESHEET
 from .project import resolve_asset_path
+from .rich_text import has_rich_markup, parse_rich_spans, spans_to_qt_html
 from .stage_effects import (
     apply_camera_transform,
     paint_curtain,
@@ -511,11 +519,26 @@ class LiveStagePreview(QWidget):
             painter.setFont(font)
             painter.setPen(text_color)
             text_y = 845 if self.speaker else 800
-            painter.drawText(
-                QRectF(160, text_y, 1600, 160),
-                Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
-                self.dialogue_text,
-            )
+            text_rect = QRectF(160, text_y, 1600, 160)
+            if has_rich_markup(self.dialogue_text):
+                doc = QTextDocument()
+                doc.setDefaultFont(font)
+                doc.setDocumentMargin(0)
+                doc.setTextWidth(text_rect.width())
+                html_body = spans_to_qt_html(parse_rich_spans(self.dialogue_text))
+                doc.setHtml(f'<div style="color:{text_color.name()};">{html_body}</div>')
+                painter.save()
+                painter.setClipRect(text_rect)
+                painter.translate(text_rect.topLeft())
+                ctx = QAbstractTextDocumentLayout.PaintContext()
+                doc.documentLayout().draw(painter, ctx)
+                painter.restore()
+            else:
+                painter.drawText(
+                    text_rect,
+                    Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
+                    self.dialogue_text,
+                )
 
         # 4. Choices overlay
         if self.choices:
