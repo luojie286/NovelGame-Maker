@@ -34,6 +34,7 @@ from .effects import (
     normalize_wait,
 )
 from .project import resolve_asset_path
+from .rich_text import strip_rich_tags
 
 BLOCK_META_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -222,7 +223,7 @@ class ScriptBlockDelegate(QStyledItemDelegate):
             painter.setPen(text_color)
             text_rect = QRectF(inner_x + 36, inner_y + 22, max(40.0, right_edge - (inner_x + 36)), 20)
             elided = painter.fontMetrics().elidedText(
-                str(meta.get("text", "")).replace("\n", " "),
+                strip_rich_tags(str(meta.get("text", ""))).replace("\n", " "),
                 Qt.TextElideMode.ElideRight,
                 int(text_rect.width()),
             )
@@ -246,7 +247,7 @@ class ScriptBlockDelegate(QStyledItemDelegate):
             painter.setPen(text_color)
             text_rect = QRectF(inner_x + 8, inner_y + 22, max(40.0, right_edge - (inner_x + 8)), 20)
             elided = painter.fontMetrics().elidedText(
-                str(meta.get("text", "")).replace("\n", " "),
+                strip_rich_tags(str(meta.get("text", ""))).replace("\n", " "),
                 Qt.TextElideMode.ElideRight,
                 int(text_rect.width()),
             )

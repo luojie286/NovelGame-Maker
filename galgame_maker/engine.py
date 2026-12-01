@@ -17,6 +17,13 @@ from .effects import (
     normalize_wait,
     resting_camera_state,
 )
+from .rich_text import (
+    RichSpan,
+    interpolate_variables,
+    parse_rich_spans,
+    slice_rich_spans,
+    strip_rich_tags,
+)
 from .text_pages import page_end, valid_page_start
 
 
@@ -228,6 +235,21 @@ class StoryEngine:
             if not self._finish_node(None):
                 return
 
+    def _variables_by_name(self, values: dict[str, int | bool] | None = None) -> dict[str, int | bool]:
+        state = self.variables_state if values is None else values
+        named: dict[str, int | bool] = {}
+        for variable_id, definition in self.variables.items():
+            name = definition.get("name")
+            if isinstance(name, str) and name and variable_id in state:
+                named[name] = state[variable_id]
+        return named
+
+    def render_text(self, raw_text: str, values: dict[str, int | bool] | None = None) -> str:
+        return interpolate_variables(raw_text, self._variables_by_name(values))
+
+    def render_plain_text(self, raw_text: str, values: dict[str, int | bool] | None = None) -> str:
+        return strip_rich_tags(self.render_text(raw_text, values))
+
     def advance(self, max_chars: int = 80) -> None:
         if self.phase != "waiting_advance":
             raise StoryError("advance is unavailable in this phase")
@@ -235,8 +257,9 @@ class StoryEngine:
         if self.page_start_offset == 0 and item.get("voice_asset_id"):
             self.commands.append({"type": "stop_voice"})
         limit = min(80, max(1, max_chars))
-        next_offset = page_end(item["text"], self.page_start_offset, maximum=limit)
-        if next_offset < len(item["text"]):
+        plain = self.render_plain_text(item["text"])
+        next_offset = page_end(plain, self.page_start_offset, maximum=limit)
+        if next_offset < len(plain):
             self.page_start_offset = next_offset
             return
         self.item_index += 1
@@ -245,12 +268,24 @@ class StoryEngine:
         self._run_items()
 
     def current_page(self, max_chars: int = 80) -> str:
+        plain, _, _ = self.current_page_rich(max_chars=max_chars)
+        return plain
+
+    def current_page_rich(self, max_chars: int = 80) -> tuple[str, list[RichSpan], bool]:
         if self.phase != "waiting_advance":
             raise StoryError("no dialogue page is active")
-        text = self.nodes[self.node_id]["items"][self.item_index]["text"]
+        raw_text = self.nodes[self.node_id]["items"][self.item_index]["text"]
+        interpolated = self.render_text(raw_text)
+        spans = parse_rich_spans(interpolated)
+        plain = "".join(span.text for span in spans)
         limit = min(80, max(1, max_chars))
-        end = page_end(text, self.page_start_offset, maximum=limit)
-        return text[self.page_start_offset:end]
+        end = page_end(plain, self.page_start_offset, maximum=limit)
+        page_spans = slice_rich_spans(spans, self.page_start_offset, end)
+        is_rich = any(
+            span.bold or span.italic or span.color is not None or span.ruby is not None
+            for span in page_spans
+        )
+        return plain[self.page_start_offset:end], page_spans, is_rich
 
     def select(self, choice_id: str) -> None:
         if self.phase not in {"waiting_choice", "stalled"}:
@@ -374,9 +409,16 @@ class StoryEngine:
                 raise StoryError(f"save references missing text item: {item_id}")
             index = indexes[0]
             offset = snapshot["page_start_offset"]
-            text = items[index]["text"]
-            if not valid_page_start(text, offset) or offset >= len(text):
-                raise StoryError("save page offset is invalid")
+            values = snapshot["variables"]
+            if set(values) != set(self.variables):
+                raise StoryError("save variables do not match the game")
+            raw_text = items[index]["text"]
+            text = self.render_plain_text(raw_text, values)
+            if not valid_page_start(text, offset) or (text and offset >= len(text)) or (not text and offset != 0):
+                if text != raw_text:
+                    offset = 0
+                else:
+                    raise StoryError("save page offset is invalid")
         else:
             if item_id is not None:
                 raise StoryError("save item_id must be null outside text")

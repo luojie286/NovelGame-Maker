@@ -40,6 +40,8 @@ from .maker_blocks import (
 from .maker_characters import CharacterPanel
 from .maker_graph import InteractiveGraphView, StoryEdgeItem, StoryNodeItem
 from .maker_inspector import BatchScriptDialog, ItemPropertyInspector, QuickComposerBar
+from .maker_publish import PublishPanel
+from .maker_replace import SearchReplaceDialog
 from .maker_stage import LivePreviewWindow, LiveStagePreview
 from .maker_style import MAKER_STYLESHEET, get_studio_stylesheet, repolish
 from .maker_text import TextPanel
@@ -57,6 +59,7 @@ from .project import (
     resolve_asset_path,
     save_project,
 )
+from .rich_text import strip_rich_tags
 from .runtime_data import compile_game
 from .script_composer import UndoHistory, apply_quick_script
 from .stage_debugger import StageDebuggerPanel, compute_dag_layout, resolve_stage_state
@@ -397,13 +400,15 @@ class MakerWindow(QMainWindow):
         tabs.addTab(self.theme_panel, "界面主题")
         self.version_panel = VersionPanel(self)
         tabs.addTab(self.version_panel, "版本管理")
+        self.publish_panel = PublishPanel(self)
+        tabs.addTab(self.publish_panel, "发布游戏")
         tabs.tabBar().hide()
         self.tabs = tabs
 
         self.studio_header = self._build_studio_header(tabs)
         workspace_layout.addWidget(self.studio_header)
         workspace_layout.addWidget(tabs, 1)
-        tabs.currentChanged.connect(self._sync_nav_pills)
+        tabs.currentChanged.connect(self._on_tab_changed)
         self.root_stack.addWidget(self.workspace_widget)
         self.root_stack.setCurrentWidget(self.welcome_hub)
 
@@ -448,6 +453,12 @@ class MakerWindow(QMainWindow):
         self.header_search_btn.clicked.connect(self.focus_quick_search)
         layout.addWidget(self.header_search_btn)
 
+        self.header_replace_btn = QPushButton("🔁 替换")
+        self.header_replace_btn.setProperty("pill", True)
+        self.header_replace_btn.setToolTip("全局查找与替换 (Ctrl+H)")
+        self.header_replace_btn.clicked.connect(self.open_search_replace_dialog)
+        layout.addWidget(self.header_replace_btn)
+
         self.project_settings_btn = QPushButton("⚙ 项目设置")
         self.project_settings_btn.setProperty("pill", True)
         self.project_settings_btn.clicked.connect(self.open_project_settings)
@@ -470,6 +481,11 @@ class MakerWindow(QMainWindow):
         for idx, btn in enumerate(getattr(self, "_nav_buttons", [])):
             btn.setProperty("active", idx == current_index)
             repolish(btn)
+
+    def _on_tab_changed(self, current_index: int) -> None:
+        self._sync_nav_pills(current_index)
+        if hasattr(self, "publish_panel") and self.tabs.widget(current_index) is self.publish_panel:
+            self.publish_panel.refresh()
 
     def _save_studio_config(self) -> None:
         if self._persist_config:
@@ -547,6 +563,11 @@ class MakerWindow(QMainWindow):
         search_action.setShortcut(QKeySequence.StandardKey.Find)
         search_action.triggered.connect(self.focus_quick_search)
         edit_menu.addAction(search_action)
+
+        replace_action = QAction("全局查找替换", self)
+        replace_action.setShortcut(QKeySequence("Ctrl+H"))
+        replace_action.triggered.connect(self.open_search_replace_dialog)
+        edit_menu.addAction(replace_action)
 
     def _make_story_tab(self):
         container = QWidget()
@@ -949,6 +970,10 @@ class MakerWindow(QMainWindow):
             self.character_panel.refresh()
             self.text_panel.refresh()
             self.theme_panel.load_part()
+            if self.tabs.currentWidget() is self.publish_panel:
+                self.publish_panel.refresh()
+            else:
+                self.publish_panel.mark_stale()
             self.quick_composer.refresh_characters(self.project.get("characters", []))
             self.schedule_branch_check()
         finally:
@@ -975,6 +1000,23 @@ class MakerWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.text_panel)
         self.text_panel.query.setFocus()
         self.text_panel.query.selectAll()
+
+    def open_search_replace_dialog(self):
+        if not self.require_project():
+            return
+        dialog = SearchReplaceDialog(self.project, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.applied_count > 0:
+            selected = self.current_node()
+            node_id = selected["id"] if selected else None
+            self.mark_dirty()
+            self.refresh_story(node_id)
+            self.text_panel.refresh()
+            if self.tabs.currentWidget() is self.publish_panel:
+                self.publish_panel.refresh()
+            else:
+                self.publish_panel.mark_stale()
+            self.update_live_preview()
+            self.statusBar().showMessage(f"全局替换完成：共替换 {dialog.applied_count} 处", 5000)
 
     def open_live_preview(self):
         self.update_live_preview()
@@ -1073,6 +1115,7 @@ class MakerWindow(QMainWindow):
         self.character_panel.refresh()
         self.text_panel.refresh()
         self.version_panel.refresh()
+        self.publish_panel.mark_stale()
         self.update_title()
         self._configure_autosave()
 
@@ -1211,6 +1254,10 @@ class MakerWindow(QMainWindow):
         self.text_panel.refresh()
         self.theme_panel.load_part()
         self.version_panel.refresh()
+        if self.tabs.currentWidget() is self.publish_panel:
+            self.publish_panel.refresh()
+        else:
+            self.publish_panel.mark_stale()
         self.root_stack.setCurrentWidget(self.workspace_widget)
         self._configure_autosave()
         if self._persist_config:
@@ -1621,9 +1668,9 @@ class MakerWindow(QMainWindow):
             speaker = chars.get(item.get("character_id"), "未知角色")
             voice_id = item.get("voice_asset_id")
             voice = f" [语音：{assets.get(voice_id, '缺失素材')}]" if voice_id else ""
-            return f"{prefix} · {speaker}：{item['text'][:36]}{voice}"
+            return f"{prefix} · {speaker}：{strip_rich_tags(item['text'])[:36]}{voice}"
         if kind == "narration":
-            return f"{prefix} · {item['text'][:42]}"
+            return f"{prefix} · {strip_rich_tags(item['text'])[:42]}"
         if kind == "set_background":
             aid = item.get("asset_id")
             return f"{prefix} · {assets.get(aid, '清除背景') if aid else '清除背景'}"
@@ -1651,7 +1698,12 @@ class MakerWindow(QMainWindow):
             self.global_vars_list.clear()
             self.edges_list.clear()
             self.leaf_hint.clear()
-            self.item_inspector.load_item(None, [], [])
+            self.item_inspector.load_item(
+                None,
+                [],
+                [],
+                variables=self.project.get("variables", []) if self.project else [],
+            )
             self.live_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
             self.embedded_preview.set_state(self.root, self.project, None, {}, status_hint="未选中节点")
             self.live_preview_window.step_label.setText("未选中节点")
@@ -1701,6 +1753,7 @@ class MakerWindow(QMainWindow):
                 row = QListWidgetItem(f"{var['name']} ({var['type']}) = {var['initial_value']}")
                 row.setData(Qt.ItemDataRole.UserRole, var["id"])
                 self.global_vars_list.addItem(row)
+        self.item_inspector.set_variables(self.project.get("variables", []))
 
     def _on_item_row_changed(self, row: int = -1):
         node = self.current_node()
@@ -1710,6 +1763,7 @@ class MakerWindow(QMainWindow):
                 self.project.get("characters", []),
                 self.project.get("assets", []),
                 root=self.root,
+                variables=self.project.get("variables", []),
             )
         else:
             self.item_inspector.load_item(
@@ -1717,6 +1771,7 @@ class MakerWindow(QMainWindow):
                 self.project.get("characters", []) if self.project else [],
                 self.project.get("assets", []) if self.project else [],
                 root=self.root,
+                variables=self.project.get("variables", []) if self.project else [],
             )
         self.update_live_preview()
 
@@ -1770,6 +1825,7 @@ class MakerWindow(QMainWindow):
                 self.project.get("characters", []),
                 self.project.get("assets", []),
                 root=self.root,
+                variables=self.project.get("variables", []),
             )
         self.update_live_preview()
 
@@ -2671,6 +2727,7 @@ class MakerWindow(QMainWindow):
             self.project.get("characters", []),
             self.project.get("assets", []),
             root=self.root,
+            variables=self.project.get("variables", []),
         )
         self.update_live_preview()
 
@@ -2707,6 +2764,7 @@ class MakerWindow(QMainWindow):
             self.project.get("characters", []),
             self.project.get("assets", []),
             root=self.root,
+            variables=self.project.get("variables", []),
         )
         self.update_live_preview()
 

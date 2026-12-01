@@ -387,7 +387,12 @@ def replace_asset(
             temporary.unlink(missing_ok=True)
 
 
-def verify_assets(directory: Path | str, data: dict[str, Any]) -> list[dict[str, str]]:
+def verify_assets(
+    directory: Path | str,
+    data: dict[str, Any],
+    *,
+    hash_cache: dict[tuple[str, int, int], str] | None = None,
+) -> list[dict[str, str]]:
     """Recompute SHA-256 for every asset in the project and return any issues."""
     root = Path(directory)
     issues: list[dict[str, str]] = []
@@ -400,17 +405,33 @@ def verify_assets(directory: Path | str, data: dict[str, Any]) -> list[dict[str,
                 "path": asset.get("path", ""), "issue": str(error),
             })
             continue
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                issues.append({
+                    "asset_id": asset["id"], "name": asset["name"],
+                    "path": asset["path"], "issue": "missing",
+                })
+                continue
+            stat = path.stat()
+            cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+            actual_sha: str | None = (
+                hash_cache.get(cache_key) if hash_cache is not None else None
+            )
+            if actual_sha is None:
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+                actual_sha = digest.hexdigest()
+                if hash_cache is not None:
+                    hash_cache[cache_key] = actual_sha
+        except OSError:
             issues.append({
                 "asset_id": asset["id"], "name": asset["name"],
-                "path": asset["path"], "issue": "missing",
+                "path": asset["path"], "issue": "unreadable",
             })
             continue
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-        if digest.hexdigest() != asset["sha256"]:
+        if actual_sha != asset["sha256"]:
             issues.append({
                 "asset_id": asset["id"], "name": asset["name"],
                 "path": asset["path"], "issue": "mismatch",
