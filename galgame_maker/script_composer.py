@@ -15,6 +15,8 @@ from .editing import ProjectEditor
 # Leading colon "：旁白" or ": 旁白" explicitly denotes narration.
 _SPEAKER_LINE_RE = re.compile(r"^([^:：\r\n]{0,32})[:：]\s*(.+)$")
 _NARRATION_PREFIXES = {"旁白", "时间", "地点", "注", "备注", "提示", "场景"}
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_NON_SPEAKER_RE = re.compile(r"^[\d\s.,/+_-]+$")
 
 
 @dataclass(frozen=True)
@@ -57,7 +59,11 @@ def parse_quick_script(
                 continue
             if not speaker or speaker == "旁白":
                 parsed.append(ParsedScriptLine("narration", None, None, body))
-            elif speaker in _NARRATION_PREFIXES and speaker not in char_by_name:
+            elif (
+                speaker in _NARRATION_PREFIXES
+                or _URL_SCHEME_RE.match(line)
+                or _NON_SPEAKER_RE.fullmatch(speaker)
+            ) and speaker not in char_by_name:
                 parsed.append(ParsedScriptLine("narration", None, None, line))
             else:
                 parsed.append(

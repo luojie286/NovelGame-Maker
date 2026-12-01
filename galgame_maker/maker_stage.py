@@ -24,7 +24,7 @@ from .effects import (
     normalize_reset_camera,
 )
 from .maker_style import MAKER_STYLESHEET
-from .project import resolve_asset_path
+from .project import normalized_project_settings, resolve_asset_path
 from .stage_effects import (
     apply_camera_transform,
     invert_camera_point,
@@ -79,10 +79,13 @@ class LiveStagePreview(QWidget):
         self.screen_filter: dict[str, Any] | None = None
         self.active_character_id: str | None = None
         self.highlight_speaker: bool = True
+        self._canvas_width: float = STAGE_WIDTH
+        self._canvas_height: float = STAGE_HEIGHT
 
         self._time_sec: float = 0.0
         self._replay_kind: str | None = None
         self._replay_item: dict[str, Any] | None = None
+        self._replay_from_camera: dict[str, Any] | None = None
         self._replay_elapsed_ms: int = 0
         self._replay_duration_ms: int = 0
         self._anim_timer = QTimer(self)
@@ -101,11 +104,32 @@ class LiveStagePreview(QWidget):
     def clear_cache(self) -> None:
         self.images.clear()
 
+    def canvas_dimensions(self) -> tuple[float, float]:
+        return max(1.0, self._canvas_width), max(1.0, self._canvas_height)
+
+    def canvas_rect(self) -> QRectF:
+        canvas_w, canvas_h = self.canvas_dimensions()
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        scale = min(w / canvas_w, h / canvas_h)
+        rw, rh = canvas_w * scale, canvas_h * scale
+        return QRectF((w - rw) / 2.0, (h - rh) / 2.0, rw, rh)
+
+    def _dialogue_box_rect(self) -> QRectF:
+        canvas_w, canvas_h = self.canvas_dimensions()
+        return QRectF(
+            120.0 * canvas_w / STAGE_WIDTH,
+            760.0 * canvas_h / STAGE_HEIGHT,
+            1680.0 * canvas_w / STAGE_WIDTH,
+            260.0 * canvas_h / STAGE_HEIGHT,
+        )
+
     def _stage_transform(self) -> tuple[float, float, float]:
-        scale = min(self.width() / STAGE_WIDTH, self.height() / STAGE_HEIGHT)
+        canvas_w, canvas_h = self.canvas_dimensions()
+        scale = min(self.width() / canvas_w, self.height() / canvas_h)
         scale = max(scale, 1e-4)
-        ox = (self.width() - STAGE_WIDTH * scale) / 2.0
-        oy = (self.height() - STAGE_HEIGHT * scale) / 2.0
+        ox = (self.width() - canvas_w * scale) / 2.0
+        oy = (self.height() - canvas_h * scale) / 2.0
         return scale, ox, oy
 
     def widget_to_stage(self, pos: QPointF) -> QPointF:
@@ -148,8 +172,10 @@ class LiveStagePreview(QWidget):
         self.root = root
         self.assets = {a["id"]: a for a in project["assets"]} if project else {}
         self.theme = (project or {}).get("theme") or {}
-        settings = (project or {}).get("settings") or {}
+        settings = normalized_project_settings(project)
         self.highlight_speaker = bool(settings.get("highlight_speaker", True))
+        self._canvas_width = max(1.0, float(settings.get("canvas_width", STAGE_WIDTH) or STAGE_WIDTH))
+        self._canvas_height = max(1.0, float(settings.get("canvas_height", STAGE_HEIGHT) or STAGE_HEIGHT))
         bg_raw = settings.get("background_color")
         if isinstance(bg_raw, str) and QColor.isValidColorName(bg_raw):
             bg_color = QColor(bg_raw)
@@ -255,17 +281,20 @@ class LiveStagePreview(QWidget):
         )
 
     def _sprite_rect_for(self, slot: str, sprite: dict[str, Any]) -> QRectF:
+        canvas_w, canvas_h = self.canvas_dimensions()
+        ref_h = min(canvas_h * 0.8, canvas_w * 1.1)
         image = self._load_image(sprite["asset_id"])
         placement = sprite.get("placement") or {}
         scale_pct = max(20, min(300, int(placement.get("scale_pct", 100))))
         if not image.isNull() and image.height() > 0:
-            factor = (864.0 / image.height()) * scale_pct / 100.0
+            factor = (ref_h / image.height()) * scale_pct / 100.0
             w, h = image.width() * factor, image.height() * factor
         else:
             # Fallback silhouette size for unloaded/synthetic assets so WYSIWYG hit-testing still works.
-            w, h = 420.0 * scale_pct / 100.0, 820.0 * scale_pct / 100.0
-        x = float(placement.get("x", DEFAULT_SLOTS.get(slot, (960, 2))[0]))
-        y = float(placement.get("y", 1040))
+            w = (ref_h * 420.0 / 864.0) * scale_pct / 100.0
+            h = (ref_h * 820.0 / 864.0) * scale_pct / 100.0
+        x = (float(placement.get("x", DEFAULT_SLOTS.get(slot, (960, 2))[0])) / STAGE_WIDTH) * canvas_w
+        y = (float(placement.get("y", 1040)) / STAGE_HEIGHT) * canvas_h
         return QRectF(x - w / 2.0, y - h, w, h)
 
     def _recompute_sprite_rects(self) -> None:
@@ -316,8 +345,9 @@ class LiveStagePreview(QWidget):
             return super().mouseMoveEvent(event)
         stage_pos = self.widget_to_stage(event.position())
         if self._dragging_slot and self._dragging_slot in self.sprites and self._drag_origin_stage is not None:
-            dx = stage_pos.x() - self._drag_origin_stage.x()
-            dy = stage_pos.y() - self._drag_origin_stage.y()
+            canvas_w, canvas_h = self.canvas_dimensions()
+            dx = (stage_pos.x() - self._drag_origin_stage.x()) * (STAGE_WIDTH / canvas_w)
+            dy = (stage_pos.y() - self._drag_origin_stage.y()) * (STAGE_HEIGHT / canvas_h)
             if abs(dx) >= 1 or abs(dy) >= 1:
                 self._drag_moved = True
             sprite = self.sprites[self._dragging_slot]
@@ -353,7 +383,7 @@ class LiveStagePreview(QWidget):
     def mouseDoubleClickEvent(self, event):
         if self.interactive and event.button() == Qt.MouseButton.LeftButton:
             stage_pos = self.widget_to_stage(event.position())
-            if DIALOGUE_BOX_RECT.contains(stage_pos):
+            if self._dialogue_box_rect().contains(stage_pos):
                 self.dialogue_activated.emit()
                 return
         super().mouseDoubleClickEvent(event)
@@ -382,11 +412,12 @@ class LiveStagePreview(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), QColor("#10131A"))
+        canvas_w, canvas_h = self.canvas_dimensions()
         scale, ox, oy = self._stage_transform()
         painter.save()
         painter.translate(ox, oy)
         painter.scale(scale, scale)
-        stage_rect = QRectF(0, 0, STAGE_WIDTH, STAGE_HEIGHT)
+        stage_rect = QRectF(0, 0, canvas_w, canvas_h)
         painter.setClipRect(stage_rect)
         painter.fillRect(stage_rect, self.canvas_bg_color or QColor("#1A1F2B"))
 
@@ -435,10 +466,10 @@ class LiveStagePreview(QWidget):
         if self.background_id:
             image = self._load_image(self.background_id)
             if not image.isNull():
-                factor = min(STAGE_WIDTH / image.width(), STAGE_HEIGHT / image.height())
+                factor = min(canvas_w / image.width(), canvas_h / image.height())
                 w, h = image.width() * factor, image.height() * factor
                 painter.drawImage(
-                    QRectF((STAGE_WIDTH - w) / 2.0, (STAGE_HEIGHT - h) / 2.0, w, h),
+                    QRectF((canvas_w - w) / 2.0, (canvas_h - h) / 2.0, w, h),
                     image,
                 )
 
@@ -479,7 +510,9 @@ class LiveStagePreview(QWidget):
                 painter.setPen(QPen(QColor("#38BDF8"), 4, Qt.PenStyle.DashLine))
                 painter.drawRect(rect)
                 # Coordinate & scale HUD badge
-                badge_rect = QRectF(rect.left(), max(16.0, rect.top() - 48.0), 420, 40)
+                badge_w = min(420.0, canvas_w - 24.0)
+                badge_x = max(12.0, min(rect.left(), canvas_w - badge_w - 12.0))
+                badge_rect = QRectF(badge_x, max(16.0, rect.top() - 48.0), badge_w, 40)
                 painter.setBrush(QColor(15, 23, 42, 225))
                 painter.setPen(QPen(QColor("#38BDF8"), 2))
                 painter.drawRoundedRect(badge_rect, 8, 8)
@@ -508,27 +541,43 @@ class LiveStagePreview(QWidget):
 
         # 3. Dialogue box (theme-aware)
         if self.dialogue_text or self.speaker:
+            dlg_rect = self._dialogue_box_rect()
+            pad_x = 40.0 * canvas_w / STAGE_WIDTH
+            pad_y = 20.0 * canvas_h / STAGE_HEIGHT
+            speaker_h = 56.0 * canvas_h / STAGE_HEIGHT
+            font_scale = max(0.65, min(1.35, dlg_rect.height() / 260.0))
             box_bg = _theme_color(self.theme, "dialogue_box", "bg_color", QColor(18, 24, 38, 215))
             box_bg.setAlpha(218)
             box_border = _theme_color(self.theme, "dialogue_box", "border_color", QColor(145, 190, 235, 200))
             text_color = _theme_color(self.theme, "dialogue_box", "text_color", QColor("#F4F7FB"))
             painter.setBrush(box_bg)
             painter.setPen(QPen(box_border, 4))
-            painter.drawRoundedRect(DIALOGUE_BOX_RECT, 18, 18)
+            painter.drawRoundedRect(dlg_rect, 18, 18)
             font = painter.font()
-            font.setPixelSize(38)
+            font.setPixelSize(max(18, int(round(38 * font_scale))))
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(QColor("#8BD3FF"))
             if self.speaker:
-                painter.drawText(QRectF(160, 780, 1600, 56), Qt.AlignmentFlag.AlignLeft, self.speaker)
+                painter.drawText(
+                    QRectF(dlg_rect.x() + pad_x, dlg_rect.y() + pad_y, dlg_rect.width() - 2 * pad_x, speaker_h),
+                    Qt.AlignmentFlag.AlignLeft,
+                    self.speaker,
+                )
             font.setBold(False)
-            font.setPixelSize(34)
+            font.setPixelSize(max(16, int(round(34 * font_scale))))
             painter.setFont(font)
             painter.setPen(text_color)
-            text_y = 845 if self.speaker else 800
+            text_top = dlg_rect.y() + (
+                pad_y + speaker_h + 9.0 * canvas_h / STAGE_HEIGHT if self.speaker else 40.0 * canvas_h / STAGE_HEIGHT
+            )
             painter.drawText(
-                QRectF(160, text_y, 1600, 160),
+                QRectF(
+                    dlg_rect.x() + pad_x,
+                    text_top,
+                    dlg_rect.width() - 2 * pad_x,
+                    max(40.0, dlg_rect.bottom() - text_top - 12.0),
+                ),
                 Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
                 self.dialogue_text,
             )
@@ -540,12 +589,16 @@ class LiveStagePreview(QWidget):
             choice_border = _theme_color(self.theme, "choice_button", "border_color", QColor("#67B3E8"))
             choice_text_color = _theme_color(self.theme, "choice_button", "text_color", QColor("#F4F7FB"))
             font = painter.font()
-            font.setPixelSize(32)
+            font.setPixelSize(max(18, int(round(32 * min(1.2, max(0.75, canvas_h / STAGE_HEIGHT))))))
             painter.setFont(font)
-            total_h = len(self.choices) * 92
-            start_y = max(160.0, (720.0 - total_h) / 2.0)
+            choice_w = min(800.0, canvas_w * 0.78)
+            choice_x = (canvas_w - choice_w) / 2.0
+            choice_h = 72.0 * min(1.2, max(0.75, canvas_h / STAGE_HEIGHT))
+            step_h = choice_h + 20.0
+            total_h = len(self.choices) * step_h
+            start_y = max(canvas_h * 0.14, (canvas_h * 0.66 - total_h) / 2.0)
             for idx, choice_text in enumerate(self.choices[:5]):
-                rect = QRectF(560, start_y + idx * 92, 800, 72)
+                rect = QRectF(choice_x, start_y + idx * step_h, choice_w, choice_h)
                 painter.setBrush(choice_bg)
                 painter.setPen(QPen(choice_border, 3))
                 painter.drawRoundedRect(rect, 14, 14)

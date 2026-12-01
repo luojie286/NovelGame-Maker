@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import sys
 from copy import deepcopy
 from datetime import datetime
@@ -1017,6 +1018,7 @@ class MakerWindow(QMainWindow):
         return False
 
     def _change_project(self) -> bool:
+        self.autosave_timer.stop()
         if self.dirty:
             result = QMessageBox.question(
                 self, "未保存修改", "当前项目有未保存的修改，是否先保存？",
@@ -1025,9 +1027,15 @@ class MakerWindow(QMainWindow):
                 | QMessageBox.StandardButton.Cancel,
             )
             if result == QMessageBox.StandardButton.Cancel:
+                self._configure_autosave()
                 return False
-            if result == QMessageBox.StandardButton.Yes and not self.save():
-                return False
+            if result == QMessageBox.StandardButton.Yes:
+                if not self.save():
+                    self._configure_autosave()
+                    return False
+            elif result == QMessageBox.StandardButton.No:
+                self._unload_project()
+                return True
         return True
 
     def _unload_project(self):
@@ -1037,10 +1045,18 @@ class MakerWindow(QMainWindow):
             self.editor.close()
             self.editor = None
         self.asset_panel.stop_media()
+        self.inline_audio_player.stop()
+        if not self.inline_audio_player.source().isEmpty():
+            self.inline_audio_player.setSource(QUrl())
+        preview_win = getattr(self, "preview_window", None)
+        if preview_win is not None:
+            preview_win.close()
+            self.preview_window = None
         self.live_preview_window.hide()
         self.live_preview.clear_cache()
         self.embedded_preview.clear_cache()
         self.item_inspector.clear_cache()
+        self.block_delegate.clear_cache()
         self.debug_var_overrides.clear()
         self.stage_debugger.clear_variable_overrides()
         self.stage_debugger.clear()
@@ -1119,6 +1135,7 @@ class MakerWindow(QMainWindow):
                 self.project,
                 record_version=True,
                 version_label="自动保存",
+                auto_version=True,
                 skip_if_unchanged=True,
                 max_auto_versions=20,
                 verify_existing_blobs=False,
@@ -1136,15 +1153,27 @@ class MakerWindow(QMainWindow):
     def open_project(self):
         if not self._change_project():
             return
-        folder = QFileDialog.getExistingDirectory(self, "打开项目文件夹")
-        if not folder:
-            return
+        self.autosave_timer.stop()
         try:
-            project = load_project(folder)
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "打开失败", str(error))
-            return
-        self.set_project(Path(folder), project)
+            folder = QFileDialog.getExistingDirectory(self, "打开项目文件夹")
+            if not folder:
+                if self.project is None:
+                    self.welcome_hub.refresh_projects(self.studio_config)
+                    self.welcome_hub.show_home()
+                    self.root_stack.setCurrentWidget(self.welcome_hub)
+                return
+            try:
+                project = load_project(folder)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "打开失败", str(error))
+                if self.project is None:
+                    self.welcome_hub.refresh_projects(self.studio_config)
+                    self.welcome_hub.show_home()
+                    self.root_stack.setCurrentWidget(self.welcome_hub)
+                return
+            self.set_project(Path(folder), project)
+        finally:
+            self._configure_autosave()
 
     def set_project(self, root: Path, project: dict):
         self._stop_branch_worker()
@@ -1278,15 +1307,80 @@ class MakerWindow(QMainWindow):
         else:
             self.branch_status_label.setText(f"分支检查：全部通过（{len(nodes)} 节点）")
 
+    def save_copy_to(self, target_dir: Path | str) -> bool:
+        if not self.require_project() or self.project is None or self.root is None:
+            return False
+        dest = Path(target_dir)
+        try:
+            if dest.resolve() == example_story_path().resolve():
+                QMessageBox.warning(self, "另存失败", "不能覆盖内置示例项目目录，请选择其他文件夹。")
+                return False
+        except OSError:
+            pass
+        if dest.exists():
+            if not dest.is_dir() or any(dest.iterdir()):
+                QMessageBox.warning(self, "另存失败", "目标位置已存在文件或非空文件夹，请选择空白目录。")
+                return False
+        created_dest = not dest.exists()
+        try:
+            shutil.copytree(
+                self.root,
+                dest,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".versions", ".cache"),
+            )
+            save_project(
+                dest,
+                self.project,
+                record_version=True,
+                version_label="保存快照",
+                auto_version=False,
+                skip_if_unchanged=True,
+            )
+        except (OSError, ValueError) as error:
+            if created_dest and dest.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            QMessageBox.warning(self, "另存失败", str(error))
+            return False
+        self.root = dest.resolve()
+        self._is_bundled_example = False
+        if self.editor is not None:
+            self.editor.close()
+        self.editor = ProjectEditor(
+            self.project,
+            index_path=self.root / ".cache" / "search_index.sqlite",
+        )
+        self.editor.sync_search_index(force_version=True)
+        self.dirty = False
+        self.update_title()
+        self._configure_autosave()
+        self.version_panel.refresh()
+        if self._persist_config:
+            record_recent_project(self.studio_config, self.root, self.project["title"])
+            self._save_studio_config()
+            self.welcome_hub.refresh_projects(self.studio_config)
+        return True
+
     def save(self) -> bool:
         if not self.require_project():
             return False
+        if self._is_bundled_example:
+            QMessageBox.information(
+                self,
+                "只读示例项目",
+                "内置示例为只读模式，不能直接覆盖原示例目录。\n请选择一个新的空白文件夹另存为可编辑副本。",
+            )
+            folder = QFileDialog.getExistingDirectory(self, "另存示例项目副本")
+            if not folder:
+                return False
+            return self.save_copy_to(Path(folder))
         try:
             save_project(
                 self.root,
                 self.project,
                 record_version=True,
                 version_label="保存快照",
+                auto_version=False,
                 skip_if_unchanged=True,
             )
         except (OSError, ValueError) as error:
@@ -1666,7 +1760,7 @@ class MakerWindow(QMainWindow):
         if target is None:
             return
         target["placement"] = dict(placement)
-        self.mark_dirty()
+        self.mark_dirty(coalesce_key=f"stage_move:{target['id']}")
         # Keep inspector spinboxes synced if this sprite item is currently selected.
         row = self.items_list.currentRow()
         if 0 <= row < len(node["items"]) and node["items"][row]["id"] == target["id"]:
@@ -1733,6 +1827,7 @@ class MakerWindow(QMainWindow):
             initial_variables=state.variables,
             auto_start=True,
             autosave=False,
+            allow_manual_save=False,
             initial_presentation=initial_pres,
         )
         self.preview_window.show()
@@ -2042,6 +2137,7 @@ class MakerWindow(QMainWindow):
             if row.data(Qt.ItemDataRole.UserRole) == edge["id"]:
                 self.edges_list.setCurrentItem(row)
                 break
+        self.update_live_preview()
 
     def connect_nodes(self):
         source = self.current_node()
@@ -2975,6 +3071,34 @@ class MakerWindow(QMainWindow):
                 box.setChecked(bool(default_val))
                 form.addRow(f"变量 {var['name']}", box)
                 var_widgets[var["id"]] = ("bool", box)
+
+        def _refresh_var_defaults() -> None:
+            nid = node_box.currentData()
+            st = (
+                resolve_stage_state(
+                    self.project,
+                    nid,
+                    limit=0,
+                    inherit_prior=inherit,
+                    var_overrides=self.debug_var_overrides,
+                )
+                if nid
+                else None
+            )
+            for var in self.project["variables"]:
+                vid = var["id"]
+                val = (
+                    st.variables.get(vid, var["initial_value"])
+                    if st is not None
+                    else self.debug_var_overrides.get(vid, var["initial_value"])
+                )
+                kind, widget = var_widgets[vid]
+                if kind == "int":
+                    widget.setValue(int(val))
+                else:
+                    widget.setChecked(bool(val))
+
+        node_box.currentIndexChanged.connect(lambda _idx: _refresh_var_defaults())
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -3010,6 +3134,7 @@ class MakerWindow(QMainWindow):
             initial_variables=test_vars,
             auto_start=True,
             autosave=False,
+            allow_manual_save=False,
             initial_presentation=initial_pres,
         )
         self.preview_window.show()
