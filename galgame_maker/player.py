@@ -23,7 +23,7 @@ from .text_pages import grapheme_ends
 
 
 class Stage(QWidget):
-    """Paint the 1920×1080 story canvas without stretching source images."""
+    """Paint the configured canvas aspect ratio without stretching source images."""
 
     clicked = Signal()
 
@@ -34,7 +34,47 @@ class Stage(QWidget):
         self.assets = {asset["id"]: asset for asset in game["assets"]}
         self.images: dict[str, QImage] = {}
         self.presentation: dict = {}
-        self.setMinimumSize(480, 270)
+        self._overlay_widget: QWidget | None = None
+        cw, ch = self.canvas_dimensions()
+        if ch > cw:
+            self.setMinimumSize(270, 420)
+        elif cw == ch:
+            self.setMinimumSize(320, 320)
+        else:
+            self.setMinimumSize(480, 270)
+
+    def canvas_dimensions(self) -> tuple[float, float]:
+        display = self.game.get("display") or {}
+        try:
+            canvas_w = float(display.get("canvas_width", 1920) or 1920)
+        except (TypeError, ValueError):
+            canvas_w = 1920.0
+        try:
+            canvas_h = float(display.get("canvas_height", 1080) or 1080)
+        except (TypeError, ValueError):
+            canvas_h = 1080.0
+        return max(1.0, canvas_w), max(1.0, canvas_h)
+
+    def canvas_rect(self) -> QRectF:
+        canvas_w, canvas_h = self.canvas_dimensions()
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        scale = min(w / canvas_w, h / canvas_h)
+        rw = canvas_w * scale
+        rh = canvas_h * scale
+        return QRectF((w - rw) / 2.0, (h - rh) / 2.0, rw, rh)
+
+    def set_overlay_widget(self, widget: QWidget) -> None:
+        self._overlay_widget = widget
+        self._sync_overlay_geometry()
+
+    def _sync_overlay_geometry(self) -> None:
+        if self._overlay_widget is not None:
+            self._overlay_widget.setGeometry(self.canvas_rect().toRect())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_overlay_geometry()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -50,8 +90,7 @@ class Stage(QWidget):
 
     def paintEvent(self, event):
         display = self.game.get("display") or {}
-        canvas_w = float(display.get("canvas_width", 1920) or 1920)
-        canvas_h = float(display.get("canvas_height", 1080) or 1080)
+        canvas_w, canvas_h = self.canvas_dimensions()
         bg_raw = display.get("background_color", "#000000")
         bg_color = (
             QColor(bg_raw)
@@ -62,42 +101,45 @@ class Stage(QWidget):
             bg_color = QColor("#000000")
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        outer_scale = min(self.width() / canvas_w, self.height() / canvas_h)
-        outer_ox = (self.width() - canvas_w * outer_scale) / 2.0
-        outer_oy = (self.height() - canvas_h * outer_scale) / 2.0
-        painter.fillRect(
-            QRectF(outer_ox, outer_oy, canvas_w * outer_scale, canvas_h * outer_scale),
-            bg_color,
-        )
-        scale = min((canvas_w * outer_scale) / 1920.0, (canvas_h * outer_scale) / 1080.0)
-        painter.translate((self.width() - 1920.0 * scale) / 2.0, (self.height() - 1080.0 * scale) / 2.0)
-        painter.scale(scale, scale)
+        rect = self.canvas_rect()
+        painter.save()
+        painter.setClipRect(rect)
+        painter.fillRect(rect, bg_color)
+        painter.translate(rect.x(), rect.y())
+        painter.scale(rect.width() / canvas_w, rect.height() / canvas_h)
         background_id = self.presentation.get("background_asset_id")
         if background_id:
             image = self.image(background_id)
             if not image.isNull():
-                factor = min(1920 / image.width(), 1080 / image.height())
+                factor = min(canvas_w / image.width(), canvas_h / image.height())
                 width, height = image.width() * factor, image.height() * factor
-                painter.drawImage(QRectF((1920 - width) / 2, (1080 - height) / 2, width, height), image)
+                painter.drawImage(
+                    QRectF((canvas_w - width) / 2.0, (canvas_h - height) / 2.0, width, height),
+                    image,
+                )
         defaults = {"left": (480, 1), "center": (960, 2), "right": (1440, 3)}
+        slot_order = list(defaults)
         sprites = self.presentation.get("sprites", {})
         ordered = sorted(
             sprites.items(),
             key=lambda pair: (
-                (pair[1].get("placement") or {}).get("z", defaults[pair[0]][1]),
-                list(defaults).index(pair[0]),
+                (pair[1].get("placement") or {}).get("z", defaults.get(pair[0], (960, 2))[1]),
+                slot_order.index(pair[0]) if pair[0] in slot_order else 99,
             ),
         )
+        ref_h = min(canvas_h * 0.8, canvas_w * 1.1)
         for slot, sprite in ordered:
             image = self.image(sprite["asset_id"])
             if image.isNull():
                 continue
             placement = sprite.get("placement") or {}
-            factor = (864 / image.height()) * placement.get("scale_pct", 100) / 100
+            factor = (ref_h / image.height()) * placement.get("scale_pct", 100) / 100.0
             width, height = image.width() * factor, image.height() * factor
-            x = placement.get("x", defaults[slot][0])
-            y = placement.get("y", 1040)
-            painter.drawImage(QRectF(x - width / 2, y - height, width, height), image)
+            default_x = defaults.get(slot, (960, 2))[0]
+            x = (float(placement.get("x", default_x)) / 1920.0) * canvas_w
+            y = (float(placement.get("y", 1040)) / 1080.0) * canvas_h
+            painter.drawImage(QRectF(x - width / 2.0, y - height, width, height), image)
+        painter.restore()
 
 
 def _theme_image(game: dict, root: Path, part: str) -> QImage:
@@ -197,7 +239,6 @@ class PlayerWindow(QMainWindow):
         self.engine: StoryEngine | None = None
         window_title = (game.get("display") or {}).get("window_title") or game["title"]
         self.setWindowTitle(window_title)
-        self.resize(1200, 720)
         self.assets = {asset["id"]: asset for asset in game["assets"]}
         self.characters = {character["id"]: character["name"] for character in game["characters"]}
         self.pages = QStackedWidget()
@@ -242,9 +283,24 @@ class PlayerWindow(QMainWindow):
         self.stage.clicked.connect(self.advance)
         story_layout.addWidget(self.stage, 1)
 
-        # Visual-novel overlay directly on top of the full-window 16:9 Stage
-        overlay = QVBoxLayout(self.stage)
-        overlay.setContentsMargins(36, 24, 36, 20)
+        cw, ch = self.stage.canvas_dimensions()
+        is_portrait = ch > cw
+        if is_portrait:
+            max_w, max_h = 900.0, 820.0
+        else:
+            max_w, max_h = 1200.0, 720.0
+        init_scale = min(max_w / cw, max_h / ch)
+        self.resize(max(360, int(round(cw * init_scale))), max(360, int(round(ch * init_scale))))
+
+        # Visual-novel overlay constrained cleanly inside the active canvas_rect
+        self.overlay_container = QWidget(self.stage)
+        self.overlay_container.setObjectName("stageOverlay")
+        self.overlay_container.setStyleSheet("#stageOverlay { background: transparent; }")
+        overlay = QVBoxLayout(self.overlay_container)
+        if is_portrait:
+            overlay.setContentsMargins(14, 14, 14, 14)
+        else:
+            overlay.setContentsMargins(36, 24, 36, 20)
         overlay.setSpacing(12)
         overlay.addStretch(3)
 
@@ -262,9 +318,12 @@ class PlayerWindow(QMainWindow):
 
         self.dialogue_panel = ThemedFrame(game, root, "dialogue")
         self.dialogue_panel.clicked.connect(self.advance)
-        self.dialogue_panel.setMinimumHeight(185)
+        self.dialogue_panel.setMinimumHeight(170 if is_portrait else 185)
         dialogue_layout = QVBoxLayout(self.dialogue_panel)
-        dialogue_layout.setContentsMargins(24, 16, 24, 12)
+        if is_portrait:
+            dialogue_layout.setContentsMargins(14, 12, 14, 10)
+        else:
+            dialogue_layout.setContentsMargins(24, 16, 24, 12)
         dialogue_layout.setSpacing(6)
         self.speaker = QLabel()
         self.speaker.setTextFormat(Qt.TextFormat.PlainText)
@@ -273,41 +332,78 @@ class PlayerWindow(QMainWindow):
         self.text.setTextFormat(Qt.TextFormat.PlainText)
         self.text.setWordWrap(True)
         self.text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self.text.setMinimumHeight(86)
+        self.text.setMinimumHeight(76 if is_portrait else 86)
         dialogue_layout.addWidget(self.text, 1)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addStretch()
         self.mode_buttons = {}
-        for mode, label in (("auto", "自动"), ("skip", "快进")):
-            button = ThemedButton(label, game, root, "menu")
-            button.setFixedSize(92, 32)
-            button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
-            self.mode_buttons[mode] = button
-            actions.addWidget(button)
-        backlog_button = ThemedButton("回看", game, root, "menu")
-        backlog_button.setFixedSize(82, 32)
-        backlog_button.clicked.connect(self.show_backlog)
-        actions.addWidget(backlog_button)
-        self.advance_button = ThemedButton("继续", game, root, "menu")
-        self.advance_button.setFixedSize(92, 32)
-        self.advance_button.clicked.connect(self.advance)
-        actions.addWidget(self.advance_button)
-        self.save_button = ThemedButton("保存", game, root, "menu")
-        self.save_button.setFixedSize(82, 32)
-        self.save_button.clicked.connect(self.show_save_menu)
-        actions.addWidget(self.save_button)
-        load_button = ThemedButton("读取", game, root, "menu")
-        load_button.setFixedSize(82, 32)
-        load_button.clicked.connect(self.show_load_menu)
-        actions.addWidget(load_button)
-        title_button = ThemedButton("返回标题", game, root, "menu")
-        title_button.setFixedSize(112, 32)
-        title_button.clicked.connect(self.return_to_title)
-        actions.addWidget(title_button)
-        dialogue_layout.addLayout(actions)
+        if is_portrait:
+            row1 = QHBoxLayout()
+            row1.setSpacing(6)
+            row1.addStretch()
+            for mode, label in (("auto", "自动"), ("skip", "快进")):
+                button = ThemedButton(label, game, root, "menu")
+                button.setFixedSize(76, 30)
+                button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
+                self.mode_buttons[mode] = button
+                row1.addWidget(button)
+            backlog_button = ThemedButton("回看", game, root, "menu")
+            backlog_button.setFixedSize(68, 30)
+            backlog_button.clicked.connect(self.show_backlog)
+            row1.addWidget(backlog_button)
+            self.advance_button = ThemedButton("继续", game, root, "menu")
+            self.advance_button.setFixedSize(76, 30)
+            self.advance_button.clicked.connect(self.advance)
+            row1.addWidget(self.advance_button)
+            row2 = QHBoxLayout()
+            row2.setSpacing(6)
+            row2.addStretch()
+            self.save_button = ThemedButton("保存", game, root, "menu")
+            self.save_button.setFixedSize(72, 30)
+            self.save_button.clicked.connect(self.show_save_menu)
+            row2.addWidget(self.save_button)
+            load_button = ThemedButton("读取", game, root, "menu")
+            load_button.setFixedSize(72, 30)
+            load_button.clicked.connect(self.show_load_menu)
+            row2.addWidget(load_button)
+            title_button = ThemedButton("返回标题", game, root, "menu")
+            title_button.setFixedSize(96, 30)
+            title_button.clicked.connect(self.return_to_title)
+            row2.addWidget(title_button)
+            dialogue_layout.addLayout(row1)
+            dialogue_layout.addLayout(row2)
+        else:
+            actions = QHBoxLayout()
+            actions.setSpacing(8)
+            actions.addStretch()
+            for mode, label in (("auto", "自动"), ("skip", "快进")):
+                button = ThemedButton(label, game, root, "menu")
+                button.setFixedSize(92, 32)
+                button.clicked.connect(lambda checked=False, selected=mode: self.toggle_mode(selected))
+                self.mode_buttons[mode] = button
+                actions.addWidget(button)
+            backlog_button = ThemedButton("回看", game, root, "menu")
+            backlog_button.setFixedSize(82, 32)
+            backlog_button.clicked.connect(self.show_backlog)
+            actions.addWidget(backlog_button)
+            self.advance_button = ThemedButton("继续", game, root, "menu")
+            self.advance_button.setFixedSize(92, 32)
+            self.advance_button.clicked.connect(self.advance)
+            actions.addWidget(self.advance_button)
+            self.save_button = ThemedButton("保存", game, root, "menu")
+            self.save_button.setFixedSize(82, 32)
+            self.save_button.clicked.connect(self.show_save_menu)
+            actions.addWidget(self.save_button)
+            load_button = ThemedButton("读取", game, root, "menu")
+            load_button.setFixedSize(82, 32)
+            load_button.clicked.connect(self.show_load_menu)
+            actions.addWidget(load_button)
+            title_button = ThemedButton("返回标题", game, root, "menu")
+            title_button.setFixedSize(112, 32)
+            title_button.clicked.connect(self.return_to_title)
+            actions.addWidget(title_button)
+            dialogue_layout.addLayout(actions)
         overlay.addWidget(self.dialogue_panel)
+        self.stage.set_overlay_widget(self.overlay_container)
         self.pages.addWidget(story)
 
         self.video = QVideoWidget()
@@ -355,7 +451,8 @@ class PlayerWindow(QMainWindow):
     def dialogue_page_capacity(self) -> int:
         """Return max visible graphemes per page, bounded by 80 and dialog box capacity."""
         font_size = self.game["theme"]["dialogue"]["font_size_px"]
-        width = max(self.text.width(), self.width() - 60, 320)
+        canvas_w = int(self.stage.canvas_rect().width())
+        width = max(self.text.width(), canvas_w - 48, 240)
         height = max(self.text.height(), self.text.minimumHeight(), 100)
         font = self.text.font()
         font.setPixelSize(font_size)

@@ -124,6 +124,7 @@ class ItemPropertyInspector(QFrame):
         self._assets: dict[str, dict[str, Any]] = {}
         self._root: Path | None = None
         self._loading = False
+        self.last_change_key: str | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 8, 10, 8)
@@ -490,6 +491,7 @@ class ItemPropertyInspector(QFrame):
             self._item["character_id"] = char_id
             self.voice_btn.setEnabled(True)
             self.voice_preview_btn.setEnabled(bool(self._item.get("voice_asset_id")))
+        self.last_change_key = None
         self.item_modified.emit(self._item["id"])
 
     def _on_text_changed(self) -> None:
@@ -501,6 +503,7 @@ class ItemPropertyInspector(QFrame):
         self._update_text_stats(new_text)
         if self._item.get("text") != new_text:
             self._item["text"] = new_text
+            self.last_change_key = f"text:{self._item['id']}"
             self.item_modified.emit(self._item["id"])
 
     def _apply_sprite_preset(self, slot: str, x: int, z: int) -> None:
@@ -544,6 +547,7 @@ class ItemPropertyInspector(QFrame):
             "scale_pct": self.scale_spin.value(),
             "z": self.z_spin.value(),
         }
+        self.last_change_key = f"sprite:{self._item['id']}"
         self.item_modified.emit(self._item["id"])
 
     def _on_audio_slider_changed(self, value: int) -> None:

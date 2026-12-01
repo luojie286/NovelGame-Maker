@@ -54,7 +54,12 @@ from .project import (
 from .runtime_data import compile_game
 from .script_composer import UndoHistory, apply_quick_script
 from .stage_debugger import StageDebuggerPanel, compute_dag_layout, resolve_stage_state
-from .studio_config import load_studio_config, record_recent_project, save_studio_config
+from .studio_config import (
+    example_story_path,
+    load_studio_config,
+    record_recent_project,
+    save_studio_config,
+)
 
 ITEM_TYPE_LABELS = {
     "dialogue": "对话",
@@ -319,6 +324,7 @@ class MakerWindow(QMainWindow):
         self.root: Path | None = None
         self.project: dict | None = None
         self.editor: ProjectEditor | None = None
+        self._is_bundled_example = False
         self.dirty = False
         self.undo_history = UndoHistory()
         self._restoring_history = False
@@ -974,12 +980,12 @@ class MakerWindow(QMainWindow):
         if hasattr(self, "header_project_label"):
             self.header_project_label.setText(f"{title}{' *' if self.dirty else ''}")
 
-    def mark_dirty(self):
+    def mark_dirty(self, coalesce_key: str | None = None):
         self.dirty = True
         if self.editor is not None:
             self.editor.bump_version()
         if self.project is not None and not self._restoring_history:
-            self.undo_history.record(self.project)
+            self.undo_history.record(self.project, coalesce_key=coalesce_key)
             self._sync_history_controls()
             self.quick_composer.refresh_characters(self.project.get("characters", []))
         self.update_title()
@@ -1006,15 +1012,43 @@ class MakerWindow(QMainWindow):
                 return False
         return True
 
+    def _unload_project(self):
+        self.autosave_timer.stop()
+        self._stop_branch_worker()
+        if self.editor is not None:
+            self.editor.close()
+            self.editor = None
+        self.asset_panel.stop_media()
+        self.live_preview_window.hide()
+        self.live_preview.clear_cache()
+        self.embedded_preview.clear_cache()
+        self.branch_cache.clear()
+        self.root = None
+        self.project = None
+        self._is_bundled_example = False
+        self.dirty = False
+        self.undo_history.reset(None)
+        self._sync_history_controls()
+        self.quick_composer.refresh_characters([])
+        self.refresh_story()
+        self.asset_panel.refresh()
+        self.character_panel.refresh()
+        self.text_panel.refresh()
+        self.version_panel.refresh()
+        self.update_title()
+        self._configure_autosave()
+
     def new_project(self):
         if not self._change_project():
             return
+        self._unload_project()
         self.welcome_hub.start_wizard()
         self.root_stack.setCurrentWidget(self.welcome_hub)
 
     def return_to_home(self):
         if not self._change_project():
             return
+        self._unload_project()
         self.welcome_hub.refresh_projects(self.studio_config)
         self.welcome_hub.show_home()
         self.root_stack.setCurrentWidget(self.welcome_hub)
@@ -1041,6 +1075,10 @@ class MakerWindow(QMainWindow):
             self.autosave_timer.stop()
             self.autosave_status_label.setText("自动保存：未打开项目")
             return
+        if self._is_bundled_example:
+            self.autosave_timer.stop()
+            self.autosave_status_label.setText("只读示例模式（已关闭自动保存）")
+            return
         settings = normalized_project_settings(self.project)
         if settings["autosave_enabled"]:
             interval_ms = max(10, int(settings["autosave_interval_sec"])) * 1000
@@ -1051,7 +1089,7 @@ class MakerWindow(QMainWindow):
             self.autosave_status_label.setText("自动保存已关闭")
 
     def _perform_autosave(self) -> bool:
-        if self.project is None or self.root is None or not self.dirty:
+        if self.project is None or self.root is None or not self.dirty or self._is_bundled_example:
             return False
         try:
             save_project(
@@ -1060,6 +1098,8 @@ class MakerWindow(QMainWindow):
                 record_version=True,
                 version_label="自动保存",
                 skip_if_unchanged=True,
+                max_auto_versions=20,
+                verify_existing_blobs=False,
             )
         except (OSError, ValueError):
             self.autosave_status_label.setText("自动保存失败")
@@ -1096,9 +1136,13 @@ class MakerWindow(QMainWindow):
         self.block_delegate.clear_cache()
         self.root = root
         self.project = project
+        try:
+            self._is_bundled_example = root.resolve() == example_story_path().resolve()
+        except OSError:
+            self._is_bundled_example = False
         self.editor = ProjectEditor(
             project,
-            index_path=root / ".cache" / "search_index.sqlite",
+            index_path=None if self._is_bundled_example else root / ".cache" / "search_index.sqlite",
         )
         self.editor.sync_search_index(force_version=True)
         self.undo_history.reset(project)
@@ -1544,7 +1588,8 @@ class MakerWindow(QMainWindow):
             if entry["id"] == item_id:
                 self._refresh_block_row(idx, entry)
                 break
-        self.mark_dirty()
+        coalesce_key = getattr(self.item_inspector, "last_change_key", None)
+        self.mark_dirty(coalesce_key=coalesce_key)
         self.update_live_preview()
 
     def _on_stage_sprite_selected(self, slot: str, item_id: str):
