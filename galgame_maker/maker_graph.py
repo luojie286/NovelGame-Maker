@@ -397,6 +397,15 @@ class StoryNodeItem(QGraphicsItem):
             rect = self.scene().itemsBoundingRect().adjusted(-180, -180, 180, 180)
             self.scene().setSceneRect(self.scene().sceneRect().united(rect))
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and hasattr(
+            self.window, "open_node_in_script_editor"
+        ):
+            self.window.open_node_in_script_editor(self.node["id"])
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
 
 class RelationEdgeItem(QGraphicsPathItem):
     """Live-updating relationship edge between two draggable character nodes."""

@@ -229,13 +229,17 @@ class PlayerWindow(QMainWindow):
         auto_start: bool = False,
         *,
         autosave: bool = True,
+        allow_manual_save: bool = True,
+        initial_presentation: dict | None = None,
     ):
         super().__init__()
         self.game = game
         self.root = root
         self.start_node_id = start_node_id
         self.initial_variables = initial_variables
+        self.initial_presentation = initial_presentation
         self.autosave = autosave
+        self.allow_manual_save = bool(allow_manual_save)
         self.engine: StoryEngine | None = None
         window_title = (game.get("display") or {}).get("window_title") or game["title"]
         self.setWindowTitle(window_title)
@@ -478,6 +482,7 @@ class PlayerWindow(QMainWindow):
             self.game,
             start_node_id=self.start_node_id,
             initial_variables=self.initial_variables,
+            initial_presentation=self.initial_presentation,
         )
         self.pages.setCurrentIndex(1)
         self.refresh()
@@ -635,7 +640,9 @@ class PlayerWindow(QMainWindow):
         for button in self.mode_buttons.values():
             button.setEnabled(phase == "waiting_advance")
         self.advance_button.setEnabled(phase == "waiting_advance")
-        self.save_button.setEnabled(phase in {"waiting_advance", "waiting_choice", "stalled"})
+        self.save_button.setEnabled(
+            self.allow_manual_save and phase in {"waiting_advance", "waiting_choice", "stalled"}
+        )
         if phase == "waiting_advance":
             item = self.engine.nodes[self.engine.node_id]["items"][self.engine.item_index]
             self.speaker.setText(self.characters.get(item.get("character_id"), ""))
@@ -772,6 +779,9 @@ class PlayerWindow(QMainWindow):
         return f"{label} · {node_name} · {saved_at}"
 
     def show_save_menu(self):
+        if not self.allow_manual_save:
+            self.statusBar().showMessage("调试试玩模式已禁用手动存档", 3000)
+            return
         self.set_mode(None)
         menu = QMenu(self)
         for info in list_save_slots(self.game):
@@ -800,6 +810,9 @@ class PlayerWindow(QMainWindow):
         self.show_load_menu()
 
     def save_slot(self, slot: SaveSlot):
+        if not self.allow_manual_save:
+            self.statusBar().showMessage("调试试玩模式已禁用手动存档", 3000)
+            return
         try:
             save_game(self.engine, self.game, slot)
         except (OSError, ValueError, KeyError) as error:
