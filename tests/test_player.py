@@ -7,7 +7,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPlainTextEdit
 
 from galgame_maker.player import PlayerWindow, ThemedFrame
 from galgame_maker.saves import AUTO_SLOT, list_save_slots, load_game, save_game, save_path
@@ -130,6 +130,49 @@ class PlayerTests(unittest.TestCase):
                     self.assertEqual(confirm.call_count, 2)
                     self.assertEqual(window.pages.currentIndex(), 1)
                     self.assertEqual(load_game(data, AUTO_SLOT, root).node_id, "start")
+            finally:
+                window.close()
+
+    def test_backlog_only_includes_the_part_of_the_current_dialogue_shown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = game()
+            data["nodes"][0]["items"] = [
+                {"id": "earlier", "type": "narration", "text": "前文"},
+                {"id": "current", "type": "narration", "text": "甲乙丙丁戊己庚辛壬癸"},
+            ]
+            window = PlayerWindow(data, Path(folder), autosave=False)
+            shown = []
+
+            def read_backlog(dialog):
+                shown.append(dialog.findChild(QPlainTextEdit).toPlainText())
+                return QDialog.DialogCode.Rejected
+
+            try:
+                with (
+                    patch.object(window, "dialogue_page_capacity", return_value=4) as capacity,
+                    patch.object(QDialog, "exec", read_backlog),
+                ):
+                    window.start_new_game()
+                    window.advance()
+                    window.advance()
+                    window.show_backlog()
+                    self.assertEqual(shown[-1], "前文")
+
+                    window.reveal_character()
+                    window.show_backlog()
+                    self.assertEqual(shown[-1], "前文\n\n甲")
+
+                    window.advance()
+                    capacity.return_value = 6
+                    window.advance()
+                    window.reveal_character()
+                    window.show_backlog()
+                    self.assertEqual(shown[-1], "前文\n\n甲乙丙丁戊")
+
+                    window.advance()
+                    window.advance()
+                    window.show_backlog()
+                    self.assertEqual(shown[-1], "前文\n\n甲乙丙丁戊己庚辛壬癸")
             finally:
                 window.close()
 
