@@ -319,6 +319,11 @@ def asset_references(project: dict, asset_id: str) -> list[str]:
     for part, style in project.get("theme", {}).items():
         if isinstance(style, dict) and style.get("image_asset_id") == asset_id:
             references.append(f"主题 {part}")
+    generated_credits = project.get("editor", {}).get("generated_credits", {})
+    for video in project["assets"]:
+        settings = generated_credits.get(video["id"])
+        if video["kind"] == "video" and isinstance(settings, dict) and settings.get("music_asset_id") == asset_id:
+            references.append(f"片尾报幕 {video['name']} 的片尾曲")
     return references
 
 

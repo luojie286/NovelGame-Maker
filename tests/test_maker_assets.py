@@ -68,6 +68,42 @@ class AssetPanelTests(unittest.TestCase):
                 window.dirty = False
                 window.close()
 
+    def test_removing_credits_music_requires_removing_the_generated_video_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "项目"
+            project = create_project(root, "制作人名单")
+            music_path = Path(folder) / "music.wav"
+            video_path = Path(folder) / "credits.mp4"
+            music_path.write_bytes(b"synthetic audio")
+            video_path.write_bytes(b"synthetic video")
+            music = import_asset(root, project, music_path, "song", "片尾曲")
+            video = import_asset(root, project, video_path, "video", "制作人报幕")
+            records = project.setdefault("editor", {}).setdefault("generated_credits", {})
+            records[video["id"]] = {"music_asset_id": music["id"]}
+            records[new_id()] = {"music_asset_id": music["id"]}
+
+            window = MakerWindow()
+            window.set_project(root, project)
+            try:
+                with patch("galgame_maker.maker_assets.QMessageBox.warning") as warning:
+                    window.asset_panel.select_asset(music["id"], "song")
+                    window.asset_panel.remove_asset()
+                    self.assertIn(music, project["assets"])
+                    self.assertIn("制作人报幕", warning.call_args.args[2])
+
+                    window.asset_panel.select_asset(video["id"], "video")
+                    window.asset_panel.remove_asset()
+                    self.assertNotIn(video, project["assets"])
+                    self.assertNotIn(video["id"], records)
+
+                    window.asset_panel.select_asset(music["id"], "song")
+                    window.asset_panel.remove_asset()
+                    self.assertNotIn(music, project["assets"])
+                    warning.assert_called_once()
+            finally:
+                window.dirty = False
+                window.close()
+
     def test_batch_import_and_category_picker_filters_by_kind(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "中文 项目"

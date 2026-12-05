@@ -18,8 +18,11 @@ from PySide6.QtWidgets import (
 
 from .engine import StoryEngine, StoryError
 from .project import resolve_asset_path
-from .saves import AUTO_SLOT, SaveSlot, list_save_slots, load_game, save_game
+from .saves import AUTO_SLOT, SaveSlot, list_save_slots, load_game, save_game, save_path
 from .text_pages import grapheme_ends
+
+
+SAVEABLE_PHASES = {"waiting_advance", "waiting_choice", "stalled"}
 
 
 class Stage(QWidget):
@@ -473,15 +476,35 @@ class PlayerWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def start_new_game(self):
-        self.stop_session_media()
-        self.engine = StoryEngine(
+        replacement = StoryEngine(
             self.game,
             start_node_id=self.start_node_id,
             initial_variables=self.initial_variables,
         )
+        if (
+            self.autosave and replacement.phase in SAVEABLE_PHASES
+            and not self._confirm_autosave_overwrite()
+        ):
+            return
+        self.stop_session_media()
+        self.engine = replacement
         self.pages.setCurrentIndex(1)
         self.refresh()
         self.write_autosave()
+
+    def _confirm_autosave_overwrite(self) -> bool:
+        try:
+            exists = save_path(self.game, AUTO_SLOT).is_file()
+        except (OSError, KeyError):
+            # An unavailable save location is reported by write_autosave.
+            return True
+        if not exists:
+            return True
+        return QMessageBox.question(
+            self, "覆盖自动存档", "开始新游戏会覆盖现有自动存档。要继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
 
     def return_to_title(self):
         self.stop_session_media()
@@ -522,7 +545,7 @@ class PlayerWindow(QMainWindow):
             self.write_autosave()
 
     def write_autosave(self):
-        if not self.autosave or self.engine.phase not in {"waiting_advance", "waiting_choice", "stalled"}:
+        if not self.autosave or self.engine.phase not in SAVEABLE_PHASES:
             return
         try:
             save_game(self.engine, self.game, AUTO_SLOT)
@@ -542,7 +565,8 @@ class PlayerWindow(QMainWindow):
         self.advance_page()
 
     def advance_page(self):
-        capacity = self.dialogue_page_capacity()
+        # The available space can change after a page has already been shown.
+        capacity = len(grapheme_ends(self.current_text))
         self._action(
             lambda: self._story_action(lambda: self.engine.advance(max_chars=capacity)),
             reveal_immediately=self.mode is not None,
@@ -593,13 +617,23 @@ class PlayerWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         text = QPlainTextEdit()
         text.setReadOnly(True)
+        current_item_id = self.engine.presentation["line_item_id"]
+        visible_end = self.engine.page_start_offset + len(self.text.text())
         paragraphs = []
         for entry in self.engine.history:
             item = self.engine.history_item(entry)
+            entry_text = item["text"]
+            if (
+                current_item_id is not None and entry.get("item_id") == current_item_id
+                and entry["node_id"] == self.engine.node_id
+            ):
+                entry_text = entry_text[:visible_end]
+            if not entry_text:
+                continue
             speaker = self.characters.get(item.get("character_id"))
             if "choice_id" in entry:
                 speaker = "已选"
-            paragraphs.append(f"{speaker}：{item['text']}" if speaker else item["text"])
+            paragraphs.append(f"{speaker}：{entry_text}" if speaker else entry_text)
         text.setPlainText("\n\n".join(paragraphs) or "暂无记录")
         text.verticalScrollBar().setValue(text.verticalScrollBar().maximum())
         layout.addWidget(text)
@@ -635,7 +669,7 @@ class PlayerWindow(QMainWindow):
         for button in self.mode_buttons.values():
             button.setEnabled(phase == "waiting_advance")
         self.advance_button.setEnabled(phase == "waiting_advance")
-        self.save_button.setEnabled(phase in {"waiting_advance", "waiting_choice", "stalled"})
+        self.save_button.setEnabled(phase in SAVEABLE_PHASES)
         if phase == "waiting_advance":
             item = self.engine.nodes[self.engine.node_id]["items"][self.engine.item_index]
             self.speaker.setText(self.characters.get(item.get("character_id"), ""))
